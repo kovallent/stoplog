@@ -5,6 +5,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 ## [Unreleased]
 
 ### Changed
+- StarRocks string columns are sized at their average length only when their statistics were collected after the table's last load (an `ANALYZE` job in `information_schema.analyze_status` that started after the newest `partitions_meta.VISIBLE_VERSION_TIME`); otherwise at their declared length. Unbounded types (`JSON`, arrays) with stale statistics fail the estimate. Run `ANALYZE TABLE` after loads to keep string estimates tight.
 - StarRocks estimates size each scan at the rows of exactly the tablets the plan lists, counted live on the backends (`information_schema.be_tablets`, replicas at their partition's visible version), instead of the whole table or the largest partitions. Pruned partitions and point lookups are now estimated at the tablets they read: on the live probe table, a point lookup on a partitioned table dropped from 4.8 MB (whole table) to 1.2 MB, and a one-day filter to 0.5 MB on a server whose `SHOW TABLET` counts had not been refreshed (before, it fell back to 4.8 MB).
 
 ### Fixed

@@ -33,6 +33,7 @@ import math
 import re
 import threading
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
@@ -152,11 +153,22 @@ def _type_width(typ: str) -> float | None:
     return None
 
 
-def _scan_width(scan: dict, types: dict[str, str]) -> tuple[float | None, str]:
+def _as_time(v: Any) -> datetime | None:
+    if isinstance(v, datetime):
+        return v
+    try:
+        return datetime.strptime(str(v).strip()[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _scan_width(scan: dict, types: dict[str, str], fresh: set[str] | None = None) -> tuple[float | None, str]:
     """Bytes a scan reads per row: each column's width, plus an offset for variable-length
     columns and a null flag per column (measured live: BytesRead counts both). Fixed-width
-    columns use their declared size; a column whose statistics are UNKNOWN (the plan then
-    assumes 1 byte) uses its declared bound, and fails when it has none."""
+    columns use their declared size. A string column uses its average length only when its
+    statistics are fresh (collected after the table's last load); otherwise, and when its
+    statistics are UNKNOWN (the plan then assumes 1 byte), it uses its declared length,
+    and fails when it has none."""
     cols = scan.get("column_stats") or []
     if not cols:
         width = max(scan["width"], 1.0)
@@ -170,12 +182,15 @@ def _scan_width(scan: dict, types: dict[str, str]) -> tuple[float | None, str]:
         if typ and (b in _FIXED or b.startswith("decimal")):
             w = max(_type_width(typ) or 0.0, c["size"] if known else 0.0)
         elif typ and b in _VARIABLE:
-            if known:
+            if known and c["name"].lower() in (fresh or set()):
                 w = c["size"] + _OFFSET
             else:
+                # No statistics, or statistics older than the last load (longer strings may
+                # have arrived since): the declared length bounds every value.
                 w = _type_width(typ)
                 if w is None:
-                    return None, f"column {c['name']} ({typ}) has no statistics and no declared length"
+                    state = "statistics older than its last load" if known else "no statistics"
+                    return None, f"column {c['name']} ({typ}) has {state} and no declared length"
         elif known:
             w = c["size"]
         else:
@@ -351,10 +366,12 @@ class StarRocksAdapter(Adapter):
             return None, f"be_tablets: no up-to-date replica of {len(missing)} of {len(want)} tablets"
         return sum(rows_by_tablet.values()), f"{len(want)} scanned tablets (be_tablets)"
 
-    def _table_info(self, tables: list[tuple[str, str]]) -> tuple[set[str], dict[str, str]]:
-        """The tables' key models (``tables_config``) and column types (``DESC``)."""
+    def _table_info(self, tables: list[tuple[str, str]]) -> tuple[set[str], dict[str, str], set[str]]:
+        """The tables' key models (``tables_config``), column types (``DESC``) and the
+        columns whose statistics are fresh (see _fresh_columns)."""
         models: set[str] = set()
         types: dict[str, str] = {}
+        fresh: set[str] | None = None
         for db, name in tables:
             _, mrows = self._run(
                 "SELECT TABLE_MODEL FROM information_schema.tables_config WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s",
@@ -363,11 +380,46 @@ class StarRocksAdapter(Adapter):
             models |= {str(r[0]).upper() for r in mrows}
             ref = ".".join("`" + p.replace("`", "``") + "`" for p in (db, name) if p)
             _, crows = self._run(f"DESC {ref}")
+            cols = set()
             for r in crows:
                 col, typ = str(r[0]).lower(), str(r[1]).lower()
+                cols.add(col)
                 if col not in types or (_type_width(typ) or 0) > (_type_width(types[col]) or 0):
                     types[col] = typ
-        return models, types
+            f = self._fresh_columns(db, name, cols)
+            fresh = f if fresh is None else fresh & f  # same bare name in two databases: both fresh
+        return models, types, fresh or set()
+
+    def _fresh_columns(self, db: str, name: str, columns: set[str]) -> set[str]:
+        """Columns whose statistics were collected after the table's last load: a finished
+        ANALYZE job (``information_schema.analyze_status``) that started after the newest
+        partition version (``partitions_meta.VISIBLE_VERSION_TIME``), strictly later, since
+        both are kept to the second. Only those columns' average string lengths are used;
+        the rest are sized at their declared length. Anything unreadable counts as stale."""
+        try:
+            _, prow = self._run(
+                "SELECT MAX(VISIBLE_VERSION_TIME) FROM information_schema.partitions_meta "
+                "WHERE DB_NAME = %s AND TABLE_NAME = %s",
+                (db, name),
+            )
+            _, jobs = self._run(
+                "SELECT Columns, StartTime FROM information_schema.analyze_status WHERE Catalog = 'default_catalog' "
+                "AND `Database` = %s AND `Table` = %s AND Status IN ('FINISH', 'SUCCESS')",
+                (db, name),
+            )
+        except Exception:
+            return set()
+        last = _as_time(prow[0][0]) if prow else None
+        if last is None:
+            return set()
+        fresh: set[str] = set()
+        for cols, started in jobs:
+            t = _as_time(started)
+            if t is None or t <= last:
+                continue
+            listed = str(cols or "").strip().lower()
+            fresh |= columns if listed in ("all", "*") else {c.strip().strip("`") for c in listed.split(",")} & columns
+        return fresh
 
     # ------------------------------------------------------------------
     def preflight(self) -> list[str]:
@@ -449,9 +501,10 @@ class StarRocksAdapter(Adapter):
             tables = table_refs.get(name, [])
             models: set[str] = set()
             types: dict[str, str] = {}
+            fresh: set[str] = set()
             if olap or any(c["kind"] == "UNKNOWN" for c in s["column_stats"]):
                 try:
-                    models, types = self._table_info(tables)
+                    models, types, fresh = self._table_info(tables)
                 except Exception as e:
                     return CostEstimate.failed(
                         "starrocks.explain_costs",
@@ -475,7 +528,7 @@ class StarRocksAdapter(Adapter):
                 else:
                     bound = f"table ({how})"
             rows = max(s["rows"], pruned or 0.0)
-            width, why = _scan_width(s, types)
+            width, why = _scan_width(s, types, fresh)
             if width is None:
                 return CostEstimate.failed(
                     "starrocks.explain_costs", f"scan {s['node']} on {s['table']}: {why} (fail-closed)"

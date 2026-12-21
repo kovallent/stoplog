@@ -309,13 +309,26 @@ def test_starrocks_scan_without_statistics_fails_closed():
     assert "SELECT * FROM `shop`.`orders`" in seen
 
 
-def _sr_catalog(model="DUP_KEYS", columns=None, partitions=(), tablets=(), fail=None):
-    """A fake StarRocks _run for the metadata the estimate reads."""
+def _sr_catalog(
+    model="DUP_KEYS",
+    columns=None,
+    partitions=(),
+    tablets=(),
+    fail=None,
+    loaded="2026-12-16 10:00:00",
+    analyzed=(("ALL", "2026-12-16 10:00:01"),),
+):
+    """A fake StarRocks _run for the metadata the estimate reads. By default the last
+    ANALYZE started after the last load, so string statistics count as fresh."""
     cols = columns or [("customer_id", "int"), ("amount", "decimal(10,2)")]
 
     def run(sql, params=None, **kw):
         if fail and fail in sql:
             raise RuntimeError("Access denied")
+        if "MAX(VISIBLE_VERSION_TIME)" in sql:
+            return ["MAX"], [(loaded,)]
+        if "analyze_status" in sql:
+            return ["Columns", "StartTime"], list(analyzed)
         if "tables_config" in sql:
             return ["TABLE_MODEL"], [(model,)]
         if sql.startswith("DESC "):
@@ -439,9 +452,42 @@ def test_starrocks_column_widths_never_trust_unknown_statistics():
     assert w is None and "no declared length" in why
     w, why = _scan_width(scan(("x", 1.0, "UNKNOWN")), {})
     assert w is None and "no known type" in why
-    # Known string statistics: average length + a 4-byte offset (measured: CHAR(10) holding
+    # Fresh string statistics: average length + a 4-byte offset (measured: CHAR(10) holding
     # 'abc' read 8 bytes a row, 3 + 4 + 1).
-    assert _scan_width(scan(("ch", 3.0, "ESTIMATE")), {"ch": "char(10)"}) == (8.0, "columns")
+    assert _scan_width(scan(("ch", 3.0, "ESTIMATE")), {"ch": "char(10)"}, {"ch"}) == (8.0, "columns")
+    # Statistics older than the last load (owner decision 2026-12-16): the declared length.
+    assert _scan_width(scan(("ch", 3.0, "ESTIMATE")), {"ch": "char(10)"}) == (15.0, "columns")
+    w, why = _scan_width(scan(("j", 3.0, "ESTIMATE")), {"j": "json"})
+    assert w is None and "older than its last load" in why
+    assert _scan_width(scan(("j", 3.0, "ESTIMATE")), {"j": "json"}, {"j"}) == (8.0, "columns")
+
+
+@pytest.mark.parametrize(
+    "loaded, analyzed, fresh",
+    [
+        ("2026-12-16 10:00:00", [("ALL", "2026-12-16 10:00:01")], {"id", "note"}),
+        ("2026-12-16 10:00:00", [("ALL", "2026-12-16 10:00:00")], set()),  # same second: not provably after
+        ("2026-12-16 10:00:00", [("ALL", "2026-12-16 09:00:00")], set()),
+        ("2026-12-16 10:00:00", [("id,note", "2026-12-16 09:00:00"), ("id", "2026-12-16 11:00:00")], {"id"}),
+        ("2026-12-16 10:00:00", [], set()),
+        (None, [("ALL", "2026-12-16 11:00:00")], set()),
+    ],
+)
+def test_starrocks_string_statistics_count_only_when_collected_after_the_last_load(loaded, analyzed, fresh):
+    a = _sr_adapter(_sr_catalog(columns=SR_COLS, loaded=loaded, analyzed=analyzed))
+    assert a._fresh_columns("shop", "orders", {"id", "note"}) == fresh
+
+
+def test_starrocks_sizes_stale_strings_at_their_declared_length():
+    tablets = [(11, 101, 7, 1000), (12, 101, 7, 1000)]
+    run = _sr_catalog(
+        columns=SR_COLS, partitions=[(101, 7)], tablets=tablets, analyzed=[("ALL", "2026-12-16 09:00:00")]
+    )
+    est = _sr_adapter(run).estimate("SELECT * FROM orders WHERE id = 4242")
+    assert est.ok and est.bytes == math.ceil(2000 * ((4 + 1) + (200 + 4 + 1)) * 1.01), est
+    # Unreadable job history counts as stale too.
+    run = _sr_catalog(columns=SR_COLS, partitions=[(101, 7)], tablets=tablets, fail="analyze_status")
+    assert _sr_adapter(run).estimate("SELECT * FROM orders WHERE id = 4242").bytes == est.bytes
 
 
 def test_starrocks_parses_tablet_lists_and_column_statistics():

@@ -260,6 +260,52 @@ def test_starrocks_sizes_scans_from_the_planned_tablets_as_the_read_only_user(st
         adapter.close()
 
 
+def test_starrocks_sizes_strings_loaded_after_analyze_at_their_declared_length(starrocks_engine):
+    """Owner decision 2026-12-16: average string lengths count only when ANALYZE ran after
+    the table's last load. Analyze short strings, then load longer ones: the estimate must
+    switch to the declared length and still cover what StarRocks reads."""
+    import pymysql
+
+    from tests.live.conftest import ACCURACY, HOST
+
+    measure = ACCURACY["starrocks"][0]
+    port = starrocks_engine.make("ro").conf.port
+    admin = pymysql.connect(host=HOST, port=port, user="root", password="", autocommit=True)
+    sql = "SELECT * FROM stoplog_test.grown_strings"
+    try:
+        cur = admin.cursor()
+        cur.execute("DROP TABLE IF EXISTS stoplog_test.grown_strings")
+        cur.execute(
+            "CREATE TABLE stoplog_test.grown_strings (id INT, body VARCHAR(300)) DUPLICATE KEY(id) "
+            "DISTRIBUTED BY HASH(id) BUCKETS 2 PROPERTIES('replication_num' = '1')"
+        )
+        cur.execute("INSERT INTO stoplog_test.grown_strings SELECT id, 'ab' FROM stoplog_test.orders WHERE id <= 20000")
+        time.sleep(1.5)  # both times are kept to the second
+        cur.execute("ANALYZE FULL TABLE stoplog_test.grown_strings WITH SYNC MODE")
+        cur.fetchall()
+        adapter = starrocks_engine.make("ro")
+        try:
+            before = adapter.estimate(sql)
+            assert before.ok, before.error
+            time.sleep(1.5)
+            cur.execute(
+                "INSERT INTO stoplog_test.grown_strings SELECT id + 20000, repeat('z', 250) "
+                "FROM stoplog_test.orders WHERE id <= 20000"
+            )
+            after = adapter.estimate(sql)
+        finally:
+            adapter.close()
+    finally:
+        admin.close()
+    assert after.ok, after.error
+    # Fresh statistics: the 2-byte average (+ offset + null flag) for 20,000 rows.
+    assert before.bytes < 20000 * 20, before.details
+    # Stale: 40,000 rows at the declared 300 bytes + 4 + 1, which covers the read.
+    actual = measure(sql)["bytes"]
+    assert after.bytes >= actual > 20000 * 250, (after.bytes, actual, after.details)
+    assert after.details["scans"][0]["width_bound"] >= 300 + 4 + 1 + 4 + 1
+
+
 def test_starrocks_server_enforces_the_row_cap_and_timeout(starrocks_engine):
     adapter = starrocks_engine.make("ro")
     try:

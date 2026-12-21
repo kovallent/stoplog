@@ -50,7 +50,7 @@ Then run `stoplog doctor --policy policies.yaml`.
 - **Merge-on-read tables:** aggregate-key and unique-key tables are read before their versions are merged (measured: 4x the rows the plan counts until compaction). `be_tablets` counts those rows; when it cannot be read, their estimate fails (fail-closed). Duplicate-key and primary-key tables fall back to the whole table instead.
 - **Columns without statistics** are sized at their declared type (`VARCHAR(n)` at n + 4 bytes); an unbounded type with no statistics (`STRING`, `JSON`, arrays) fails the estimate. Run `ANALYZE TABLE` to size strings at their average length.
 - **Measured live** (16 query shapes against StarRocks's `BytesRead`, 4 runs): no estimate is below what StarRocks read. Closest 1.01 (full scans, strings, aggregate keys); point lookup 14.8x and partitioned one-day filter 4.3x, because StarRocks also skips pages and columns inside the tablets it reads, which the plan does not show.
-- String widths still come from statistics: strings loaded after the last `ANALYZE` that are longer than the average can make a string-heavy scan wider than estimated.
+- **String widths:** a string column is sized at its average length only when `ANALYZE` ran after the table's last load; otherwise at its declared length (`VARCHAR(n)` at n + 4 bytes; `STRING` is `VARCHAR(65533)`, so scans of it are priced high until the next `ANALYZE`). `JSON`, arrays and other unbounded types fail the estimate when their statistics are older than the last load. Run `ANALYZE TABLE` after loads to keep string estimates tight.
 - **Tier:** `heuristic`. StarRocks does not bill per query, so USD is a scan-price proxy.
 
 Details: [`docs/COST_ESTIMATES.md`](../COST_ESTIMATES.md#starrocks).
