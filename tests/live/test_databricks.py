@@ -717,3 +717,67 @@ def test_pruning_probe(databricks_engine, S):
     assert all(x["estimated_bytes"] is not None for x in rows), [
         (x["table"], x["query"], x["estimate_error"]) for x in rows
     ]
+
+
+# ---------------------------------------------------------------- partition file sizes
+
+#: Predicates on the partition column, and the files' sizes they should select.
+METADATA_PROBES = {
+    "one-day": "order_date = '2026-03-01'",
+    "one-week": "order_date >= '2026-07-01' AND order_date < '2026-07-08'",
+    "between-month": "order_date BETWEEN '2026-05-01' AND '2026-05-31'",
+    "in-list": "order_date IN ('2026-03-01', '2026-03-05')",
+    "function": "month(order_date) = 4",
+    "no-match": "order_date = '1999-01-01'",
+}
+
+
+def test_metadata_probe(databricks_engine, S):
+    """Diagnostic: what `_metadata.file_size` under a partition filter reports, what the
+    lookup itself reads and takes, how its plan prints the filter, and what the filtered
+    query then reads. Written to databricks-metadata-probe.json."""
+    ro = databricks_engine.make("ro")
+    out, runs = {}, []
+    with databricks_engine.raw("ro") as raw:
+        _run(raw, "SET use_cached_result = false")
+        for name, pred in METADATA_PROBES.items():
+            t = f"{S}.orders"
+            lookup = (
+                "SELECT COUNT(*) AS files, COALESCE(SUM(s), 0) AS bytes FROM (SELECT _metadata.file_path AS p, "
+                f"MAX(_metadata.file_size) AS s FROM {t} WHERE {pred} GROUP BY _metadata.file_path) AS f"
+            )
+            query = f"SELECT COUNT(DISTINCT note), SUM(amount), MAX(id), MAX(customer_id) FROM {t} WHERE {pred}"
+            entry = {"lookup_plan": ro._plan(lookup, cost=False), "query_plan": ro._plan(query, cost=False)}
+            for kind, sql in (("lookup", lookup), ("query", query)):
+                with raw.cursor() as cur:
+                    start = time.monotonic()
+                    cur.execute(sql)
+                    rows = cur.fetchall()
+                    entry[f"{kind}_wall_seconds"] = round(time.monotonic() - start, 3)
+                    if kind == "lookup":
+                        entry["files"], entry["file_bytes"] = int(rows[0][0]), int(rows[0][1])
+                    runs.append((name, kind, cur.query_id))
+            out[name] = entry
+    ids = [r[-1] for r in runs]
+    entries = _history(
+        databricks_engine,
+        "ro",
+        statement_ids=ids,
+        want=lambda es: len(es) == len(ids) and all(e.is_final and e.metrics for e in es),
+    )
+    by_id = {e.query_id: e.metrics for e in entries}
+    for name, kind, qid in runs:
+        m = by_id[qid]
+        out[name][kind] = {
+            "read_bytes": m.read_bytes,
+            "read_files": m.read_files_count,
+            "read_files_bytes": m.read_files_bytes,
+            "pruned_files": m.pruned_files_count,
+            "execution_ms": m.execution_time_ms,
+            "rows_read": m.rows_read_count,
+        }
+    path = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "databricks-metadata-probe.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(out, indent=2, default=str))
+    for name, e in out.items():
+        assert e["query"]["read_bytes"] <= e["file_bytes"], (name, e)
