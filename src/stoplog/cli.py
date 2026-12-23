@@ -52,7 +52,7 @@ def cmd_init(args) -> int:
     if dst.exists() and not args.force:
         print(f"{dst} exists; use --force to overwrite", file=sys.stderr)
         return 1
-    dst.write_text(src.read_text())
+    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
     print(f"wrote {dst}")
     return 0
 

@@ -17,7 +17,7 @@ def load_corpus(path: str | Path | None = None) -> tuple[Policy, list[dict]]:
     p = Path(path) if path else DEFAULT_CORPUS
     if not p.exists():
         raise FileNotFoundError(f"benchmark corpus not found at {p}; pass --corpus")
-    data = yaml.safe_load(p.read_text())
+    data = yaml.safe_load(p.read_text(encoding="utf-8"))
     return Policy.model_validate(data.get("policy") or {}), list(data["cases"])
 
 

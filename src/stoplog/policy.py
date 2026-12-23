@@ -369,7 +369,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 
 def load_yaml(path: str | Path):
     """The policy file's YAML, refusing duplicate keys."""
-    return yaml.load(Path(path).read_text(), Loader=_UniqueKeyLoader)  # noqa: S506  # a SafeLoader
+    return yaml.load(Path(path).read_text(encoding="utf-8-sig"), Loader=_UniqueKeyLoader)  # noqa: S506  # a SafeLoader
 
 
 def load_policy(path: str | Path | None) -> Policy:

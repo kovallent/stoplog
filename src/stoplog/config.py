@@ -356,7 +356,7 @@ def load_connection(path: str | Path | None, override: dict | None = None) -> Co
     if path is not None:
         try:
             data = load_yaml(path) or {}
-        except yaml.YAMLError as e:
+        except (yaml.YAMLError, UnicodeDecodeError) as e:
             raise ConfigError(f"cannot read {path}: {e}") from e
         raw = data.get("connection") or {}
     if override:

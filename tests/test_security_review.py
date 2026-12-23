@@ -111,6 +111,17 @@ def test_a_repeated_policy_key_is_an_error(tmp_path):
         load_policy(p)
 
 
+@pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
+def test_a_policy_file_is_read_as_utf8_on_every_system(tmp_path, bom):
+    # Windows' default encoding turned `größen_pii` into a name that matches no table.
+    p = tmp_path / "policy.yaml"
+    p.write_bytes(bom + "version: 1\ntables:\n  block: [größen_pii]\n".encode())
+    assert load_policy(p).tables.block == ["größen_pii"]
+    p.write_bytes("version: 1\ntables:\n  block: [größen_pii]\n".encode("cp1252"))
+    with pytest.raises(ValueError):
+        load_policy(p)
+
+
 def test_a_repeated_config_key_is_an_error(tmp_path):
     p = tmp_path / "stoplog.yaml"
     p.write_text("connection: {type: duckdb, path: a.db}\nconnection: {type: duckdb, path: b.db}\n")

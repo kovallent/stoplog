@@ -120,7 +120,7 @@ class ApprovalStore:
         p = self._path(approval_id)
         if not p.exists():
             raise ApprovalError(f"approval {approval_id} not found")
-        req = ApprovalRequest(**json.loads(_retry_sharing(p.read_text)))
+        req = ApprovalRequest(**json.loads(_retry_sharing(lambda p=p: p.read_text(encoding="utf-8"))))
         if self._used_marker(approval_id).exists():
             req.status = "used"
         return req
@@ -159,7 +159,7 @@ class ApprovalStore:
         out = []
         for p in sorted(self.dir.glob("*.json")):
             try:
-                r = ApprovalRequest(**json.loads(_retry_sharing(p.read_text)))
+                r = ApprovalRequest(**json.loads(_retry_sharing(lambda p=p: p.read_text(encoding="utf-8"))))
             except (ValueError, TypeError):
                 continue
             if p.with_suffix(".used").exists():

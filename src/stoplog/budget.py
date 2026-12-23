@@ -107,7 +107,7 @@ class BudgetTracker:
             version = (st.st_ino, st.st_mtime_ns, st.st_size)
             if version == self._seen:
                 return
-            data = json.loads(self._path.read_text())
+            data = json.loads(self._path.read_text(encoding="utf-8"))
             self._agent = {k: [list(e) for e in v] for k, v in data.get("agents", {}).items()}
             self._seen = version
         except (OSError, ValueError) as e:
@@ -119,7 +119,7 @@ class BudgetTracker:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"agents": self._agent}))
+        tmp.write_text(json.dumps({"agents": self._agent}), encoding="utf-8")
         os.replace(tmp, self._path)
 
     def _shared(self):
@@ -134,7 +134,7 @@ class BudgetTracker:
         return sum(e[1] for e in entries)
 
     def snapshot(self, agent_id: str, session_id: str) -> dict:
-        with self._lock:
+        with self._lock, self._shared():  # Windows cannot replace a file being read
             self._load()
             return {
                 "session_spent_usd": round(self._session.get(session_id, 0.0), 6),
@@ -146,7 +146,7 @@ class BudgetTracker:
 
     def check(self, agent_id: str, session_id: str, usd: float) -> Finding | None:
         """Would spending `usd` exceed a budget? Does not reserve."""
-        with self._lock:
+        with self._lock, self._shared():  # Windows cannot replace a file being read
             self._load()
             return self._over(agent_id, session_id, usd)
 

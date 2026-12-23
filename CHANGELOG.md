@@ -23,6 +23,7 @@ Fourth pre-release: fixes from an internal security review of the guard, policie
 - Allowlisted `UPDATE ... FROM`, `MERGE` and `RETURNING` could copy a blocked column.
 - Databricks `TRANSFORM ... USING` (runs a script) is blocked, and so are T-SQL statements that follow a query without a semicolon (`... FROM orders SHUTDOWN`).
 - `functions.block` adds, among others, `ts_stat`, `ts_rewrite`, `crosstab*`, `http_*`, `net.http_*`, `cron.*`, `aws_s3.*`, `aws_lambda.*`, `get_query_dump*`, `inspect_*`, `get_presigned_url` and the MySQL replication wait functions.
+- Policy and connection files are read as UTF-8 on every system. On Windows they were read in the system's encoding, so a block pattern with a letter such as `ö` matched nothing. A file in another encoding is refused.
 - The per-agent budget is shared by every Stoplog process that uses the same `budgets.state_file`. Before, each process could spend the whole budget.
 - An approval is good only for the warehouse connection it was given for, also when several servers share one approval store. `stoplog approvals approve` shows that warehouse, and `approvals list` prints each query on one line with control characters escaped.
 - The HTTP server closes WebSocket connections, which skipped the token check. Stoplog serves nothing over them.
