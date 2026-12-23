@@ -4,12 +4,12 @@ From nothing to an agent querying your warehouse through Stoplog. Needs Python 3
 
 ## Install
 
-Stoplog is in alpha, so PyPI has pre-releases only. Because no final release exists yet, a plain `pip install stoplog` installs the latest one (`0.1.0a2`, 2026-12-15).
+Stoplog is in alpha, so PyPI has pre-releases only. Because no final release exists yet, a plain `pip install stoplog` installs the latest one (`0.1.0a3`, 2026-12-23).
 
 ```bash
 python -m venv .venv && . .venv/bin/activate      # or use pipx
 pip install stoplog
-stoplog --version     # 0.1.0a2
+stoplog --version     # 0.1.0a3
 ```
 
 For a warehouse driver, add its extra:
@@ -27,7 +27,7 @@ pip install "stoplog[snowflake]"
 | SQL Server, Oracle, StarRocks | `sqlserver`, `oracle`, `starrocks` |
 | All of them | `all` |
 
-To try unreleased work from `main`, install from GitHub instead: `pip install "stoplog[snowflake] @ git+https://github.com/kovallent/stoplog"` (add `@<commit sha>` after the URL to pin a commit). `0.1.0a1`, the first pre-release, has only four warehouses and predates the live-account fixes; avoid pinning it.
+To try unreleased work from `main`, install from GitHub instead: `pip install "stoplog[snowflake] @ git+https://github.com/kovallent/stoplog"` (add `@<commit sha>` after the URL to pin a commit). Avoid pinning the older pre-releases: `0.1.0a2` prices some StarRocks, Trino, Dremio and Databricks queries too low, and `0.1.0a1` has only four warehouses and predates the live-account fixes.
 
 ## 1. Try it with no credentials
 

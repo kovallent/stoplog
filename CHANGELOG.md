@@ -4,6 +4,20 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.1.0a3] - 2026-12-23
+
+Third pre-release, about cost estimates. **Upgrade if you use StarRocks, Trino, Dremio or Databricks:** 0.1.0a2 could price some of their queries below what the warehouse reads, so a query could pass a cost cap it should have hit. Databricks, Dremio, StarRocks and MySQL estimates are also much closer for many filtered queries. No policy change is needed: existing policy files load as they are, and the new settings have defaults.
+
+**Migrations from 0.1.0a2.** With cost rules on, some queries that ran before are now blocked until the table can be priced:
+- **Trino:** run `ANALYZE` on Hive, Delta Lake and Hudi tables. On Iceberg, let the read-only user `SELECT` from `"table$files"`; without it, Iceberg tables need column statistics too.
+- **StarRocks:** run `ANALYZE TABLE` after each load. Until then, strings are priced at their declared length, and `JSON`, arrays and other unbounded types have no estimate.
+- **Dremio:** queries that read list, map or struct columns have no estimate. Text that cannot be measured in 5 seconds has none either: filter on a partition column, raise `lookup_timeout_seconds` or set `text_bytes`. Run `OPTIMIZE TABLE` on tables with deleted rows before reading text from them.
+- **Databricks:** a table read `VERSION AS OF` or `TIMESTAMP AS OF` needs the lookup below, and `table@v1` must be written as `VERSION AS OF`.
+- **New lookup queries, on by default:** on MySQL, MariaDB, Databricks and Dremio, Stoplog may first run queries of its own to price yours, each limited to 1 second (MySQL, MariaDB) or 5 seconds (Databricks, Dremio). On Dremio they read the text columns, once per table version. They appear in the warehouse's query history. `lookup_timeout_seconds: 0` in `connection:` turns them off, at the price of whole-table estimates, or of no estimate for Dremio text and older Databricks versions.
+- Estimates moved in both directions, so review `max_bytes`, `approval_bytes` and USD caps for these engines.
+
+**Known gap:** on Databricks, a view that reads an older version of a table with many deletion vectors can still be priced too low.
+
 ### Added
 - Dremio: `lookup_timeout_seconds` (default 5) limits the lookup that measures text columns, and `text_bytes` counts text at a fixed size instead.
 - MySQL and MariaDB: constant index ranges on large tables are measured before pricing, with an index-only count limited to `lookup_timeout_seconds` (default 1; 0 turns it off) on tables of at least `lookup_min_bytes` (default 64 MiB). Anything that cannot be shown to be the query's own range keeps the full-table price.
@@ -113,6 +127,7 @@ First pre-release, published to reserve the `stoplog` name on PyPI. It is an alp
 - JSON audit record for every request, written before execution.
 - Adapters: DuckDB, Snowflake, BigQuery, Databricks. CLI: `stoplog serve`, `demo`, `bench`, `doctor`, `approvals`.
 
-[Unreleased]: https://github.com/kovallent/stoplog/compare/v0.1.0a2...HEAD
+[Unreleased]: https://github.com/kovallent/stoplog/compare/v0.1.0a3...HEAD
+[0.1.0a3]: https://github.com/kovallent/stoplog/compare/v0.1.0a2...v0.1.0a3
 [0.1.0a2]: https://github.com/kovallent/stoplog/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/kovallent/stoplog/releases/tag/v0.1.0a1
