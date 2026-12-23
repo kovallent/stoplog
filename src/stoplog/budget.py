@@ -14,6 +14,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .ast_guard import Finding
 from .cost import _sane
@@ -39,7 +40,7 @@ class BudgetTracker:
         # agent_id -> list of [ts, usd, reservation_id] inside the rolling window.
         # State files written before reservation ids existed hold [ts, usd]; those
         # entries still count toward the window but can no longer be settled.
-        self._agent: dict[str, list[list[float]]] = {}
+        self._agent: dict[str, list[list[Any]]] = {}
         self._path = Path(rules.state_file) if rules.state_file else None
         self._load()
 
