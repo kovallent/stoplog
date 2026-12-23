@@ -12,8 +12,8 @@
   file's footer. A partition filter on a table of at least ``lookup_min_bytes`` is
   measured: a query limited to ``lookup_timeout_seconds`` adds up the sizes of the files
   in those partitions (``_metadata.file_size``; no column is read), used only when the
-  warehouse's plans show that it prunes no more than the query does. Run ``ANALYZE TABLE ... COMPUTE
-  STATISTICS`` on large tables to get usable estimates.
+  warehouse's plans show that it prunes no more than the query does. Run ``ANALYZE
+  TABLE ... COMPUTE STATISTICS`` on large tables to get usable estimates.
 - Plan check: Databricks has no read-only session, so before running a query the
   adapter asks the warehouse for its plan (``EXPLAIN``) and refuses anything that is
   not a plain query: a command or write node, a Python UDF (runs code), or a model or
@@ -170,6 +170,9 @@ def parse_explain_cost(plan: str) -> tuple[int | None, list[int]]:
 FOOTER_BYTES = 256 * 1024
 SPLIT_BYTES = 32 * 1024**2
 FILE_MARGIN = 1.01
+#: A file with deleted rows also reads its deletion vector, with up to 2 MiB of read-ahead
+#: (live: 2,090,924 bytes on top of a 490,126-byte file and its footer).
+VECTOR_BYTES = 2 * 1024**2
 MAX_LOOKUPS = 4
 MAX_LOOKUP_PLANS = 8
 
@@ -194,9 +197,15 @@ def plan_leaves(plan: str) -> list[tuple[str | None, int]]:
     return out
 
 
-def whole_table_bytes(size: int, files: int) -> int:
-    """The most a scan reads of a Delta table of `size` bytes in `files` files."""
-    return math.ceil(size * FILE_MARGIN) + min(size, FOOTER_BYTES * (files + size // SPLIT_BYTES))
+def scan_bytes(size: int, files: int, vectors: int, footers: int | None = None) -> int:
+    """The most a scan reads of `files` Delta files of `size` bytes in all, of which at
+    most `vectors` have a deletion vector. `footers` is the footer bytes when the size of
+    each file is known; otherwise every file could be as large as the rest allow."""
+    splits = size // SPLIT_BYTES
+    if footers is None:
+        footers = min(size, FOOTER_BYTES * (files + splits))
+    vectors = min(vectors, files)
+    return math.ceil(size * FILE_MARGIN) + footers + (VECTOR_BYTES * (vectors + splits) if vectors else 0)
 
 
 def plain_plan_text(sql: str) -> bool:
@@ -456,13 +465,28 @@ class DatabricksAdapter(Adapter):
             size, files = int(d["sizeInBytes"]), int(d["numFiles"])
             if size < 0 or files < 0:
                 return None
-            columns = d.get("partitionColumns") or []
-            if isinstance(columns, str):  # the connector returns arrays as JSON text
-                columns = json.loads(columns)
-            parts = [str(c).lower() for c in columns]
+
+            def value(key: str) -> Any:  # the connector can return arrays and maps as JSON text
+                v = d.get(key)
+                return json.loads(v) if isinstance(v, str) else v
+
+            parts = [str(c).lower() for c in value("partitionColumns") or []]
+            counted = dict(value("statistics") or {}).get("numDeletionVectors")
+            features = value("tableFeatures")
+            # Without a count, any file of a table that supports deletion vectors may have one.
+            possible = features is None or "deletionVectors" in features
+            vectors = int(counted) if counted is not None else files if possible else 0
         except Exception:
             return None
-        return {"name": name, "size": size, "files": files, "partitions": parts}
+        return {
+            "name": name,
+            "size": size,
+            "files": files,
+            "partitions": parts,
+            "vectors": vectors,
+            "vectors_possible": possible or vectors > 0,
+            "bytes": scan_bytes(size, files, vectors),
+        }
 
     def _scans(self, sql: str) -> list[dict[str, Any]]:
         problem = single_query_problem(sql)
@@ -479,15 +503,17 @@ class DatabricksAdapter(Adapter):
         return scans
 
     @staticmethod
-    def _lookup_sql(detail: dict[str, Any], conditions: list[Any]) -> str:
+    def _lookup_sql(detail: dict[str, Any], conditions: list[Any], version: str = "") -> str:
         from sqlglot import exp
 
-        where = exp.and_(*conditions).sql(dialect="databricks")
+        source = f"{detail['name']} {version}".strip()
+        if conditions:
+            source += " WHERE " + exp.and_(*conditions).sql(dialect="databricks")
         return (
             f"SELECT COUNT(*) AS files, COALESCE(SUM(s), 0) AS bytes, "
             f"COALESCE(SUM(LEAST(s, {FOOTER_BYTES}) * CEIL(s / {SPLIT_BYTES})), 0) AS footers FROM "
-            f"(SELECT _metadata.file_path AS p, MAX(_metadata.file_size) AS s FROM {detail['name']} "
-            f"WHERE {where} GROUP BY _metadata.file_path) AS f"
+            f"(SELECT _metadata.file_path AS p, MAX(_metadata.file_size) AS s FROM {source} "
+            f"GROUP BY _metadata.file_path) AS f"
         )
 
     def _run_lookup(self, sql: str) -> tuple[int, int, int]:
@@ -550,50 +576,67 @@ class DatabricksAdapter(Adapter):
                         files, size, footers = self._run_lookup(lookup)
                         measured[lookup] = {
                             "files": files,
-                            "bytes": math.ceil(size * FILE_MARGIN) + footers,
+                            "bytes": scan_bytes(size, files, detail["vectors"], footers),
                             "lookup": lookup,
                         }
                     bound = measured.get(lookup)
             if detail:
-                whole = whole_table_bytes(detail["size"], detail["files"])
-                if bound is None or bound["bytes"] >= whole:
-                    bound = {"files": detail["files"], "bytes": whole}
+                if bound is None or bound["bytes"] >= detail["bytes"]:
+                    bound = {"files": detail["files"], "bytes": detail["bytes"]}
                 out.setdefault(scan["table"], []).append(bound)
         return out
 
-    def _direct_tables(self, sql: str) -> set[str]:
-        """Full names of the tables the query itself names at their current version. A
-        table reached through a view, or read as of an older version, is left out:
-        DESCRIBE DETAIL and a lookup would describe the current version."""
+    def _named_tables(self, sql: str) -> dict[str, set[str]]:
+        """Full names of the tables the query itself names, each with the versions it is
+        read at ("" for the current one). A table reached through a view is not in it."""
         import sqlglot
         from sqlglot import exp
 
         tree = sqlglot.parse_one(sql, read="databricks")
         ctes = {c.alias.lower() for c in tree.find_all(exp.CTE)}
-        current: set[str] = set()
-        other: set[str] = set()
+        out: dict[str, set[str]] = {}
         for t in tree.find_all(exp.Table):
-            catalog, db = t.catalog or self.conf.catalog, t.db or self.conf.schema_
-            if not (t.name and catalog and db) or (not t.db and t.name.lower() in ctes):
+            if not isinstance(t.this, exp.Identifier):
                 continue
-            name = f"{catalog}.{db}.{t.name}".lower()
-            plain = isinstance(t.this, exp.Identifier) and "@" not in t.name
-            (current if plain and not (t.args.get("version") or t.args.get("when")) else other).add(name)
-        return current - other
+            old = t.args.get("version") or t.args.get("when")
+            version = old.sql(dialect="databricks") if old else ""
+            if "@" in t.name:
+                raise AdapterError(f"write {t.name!r} as VERSION AS OF or TIMESTAMP AS OF")
+            if not t.db and t.name.lower() in ctes:
+                continue
+            catalog, db = t.catalog or self.conf.catalog, t.db or self.conf.schema_
+            if catalog and db:
+                out.setdefault(f"{catalog}.{db}.{t.name}".lower(), set()).add(version)
+            elif version:
+                raise AdapterError(f"name the table read {version} in full (catalog.schema.table)")
+        return out
+
+    def _version_bytes(self, detail: dict[str, Any], version: str) -> int:
+        """The most a scan of an older version reads. DESCRIBE DETAIL has only the current
+        version, so the older one's files are always looked up; without that, no estimate."""
+        if self.conf.lookup_timeout_seconds <= 0:
+            raise AdapterError(f"a table read {version} is sized by a lookup, and lookup_timeout_seconds is 0")
+        lookup = self._lookup_sql(detail, [], version)
+        found = self._scans(lookup)
+        if len(found) != 1 or found[0]["filtered"] or found[0]["partition"]:
+            raise AdapterError(f"the files of the table {version} cannot be listed")
+        files, size, footers = self._run_lookup(lookup)
+        return scan_bytes(size, files, files if detail["vectors_possible"] else 0, footers)
 
     def _size_leaves(self, sql: str, plan: str) -> tuple[list[int], list[dict[str, Any]]]:
         """The plan's leaf sizes with every Delta table priced by its files."""
         leaves = plan_leaves(plan)
         found = {n: d for n in dict.fromkeys(n for n, _ in leaves if n) if (d := self._detail(n))}
-        direct = self._direct_tables(sql)
+        named = self._named_tables(sql)
         # A view in the query may read one of the same tables at another version.
-        only_tables = direct <= {n for n, _ in leaves}
+        no_views = set(named) <= {n for n, _ in leaves}
+        current = {n for n, versions in named.items() if versions == {""} and no_views}
         measured: dict[str, list[dict[str, Any]]] = {}
-        if self.conf.lookup_timeout_seconds > 0 and only_tables:
+        if self.conf.lookup_timeout_seconds > 0:
             big = {
                 n: d
                 for n, d in found.items()
-                if n in direct and d["partitions"] and d["size"] >= self.conf.lookup_min_bytes
+                if n in current and d["partitions"] and d["size"] >= self.conf.lookup_min_bytes
             }
             try:
                 measured = self._partition_bounds(sql, big)
@@ -602,16 +645,25 @@ class DatabricksAdapter(Adapter):
         sizes = [size for n, size in leaves if n not in found]
         tables = []
         for n, d in found.items():
-            whole = whole_table_bytes(d["size"], d["files"])
             planned = [size for name, size in leaves if name == n]
-            if n in direct and only_tables:
-                scans = measured.get(n, [])
+            scans = measured.get(n, [])
+            if n in current:
                 # A scan the physical plan reuses, or does not show, counts at the full size.
-                mine = [s["bytes"] for s in scans] + [whole] * max(0, len(planned) - len(scans))
+                mine = [s["bytes"] for s in scans] + [d["bytes"]] * max(0, len(planned) - len(scans))
             else:
-                scans, mine = [], [max(whole, size) for size in planned]
+                old = [self._version_bytes(d, v) for v in sorted(named.get(n, set()) - {""})]
+                # Through a view the version is not known: at least the current one and the plan's.
+                sure = bool(old) and no_views
+                least = max([*old, *([] if sure and "" not in named[n] else [d["bytes"]])])
+                mine = [least if sure else max(least, size) for size in planned]
             sizes += mine
-            entry = {"table": n, "table_bytes": d["size"], "table_files": d["files"], "scan_bytes": mine}
+            entry = {
+                "table": n,
+                "table_bytes": d["size"],
+                "table_files": d["files"],
+                "deletion_vectors": d["vectors"],
+                "scan_bytes": mine,
+            }
             if looked := [s for s in scans if "lookup" in s]:
                 entry["lookups"] = looked
             tables.append(entry)

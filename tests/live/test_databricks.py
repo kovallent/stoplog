@@ -765,7 +765,7 @@ def test_partition_bounds(databricks_engine, S):
     off = databricks_engine.make("rw", allow_write_grants=True, lookup_timeout_seconds=0)
     suffix = uuid.uuid4().hex[:8]
     small, large = f"{S}.bound_part_{suffix}", f"{S}.bound_large_{suffix}"
-    runs, tighter = [], []
+    runs, tighter, details = [], [], []
     with databricks_engine.raw("rw") as raw:
 
         def run(name, sql, most=None):
@@ -773,7 +773,7 @@ def test_partition_bounds(databricks_engine, S):
             est = rw.estimate(sql)
             seconds = round(time.monotonic() - start, 2)
             assert est.ok, (name, est.error)
-            full = off.estimate(sql)
+            full = est if "VERSION AS OF" in sql else off.estimate(sql)
             if most is not None and not est.bytes <= most * full.bytes:
                 tighter.append((name, est.bytes, full.bytes))
             with raw.cursor() as cur:
@@ -789,13 +789,20 @@ def test_partition_bounds(databricks_engine, S):
             _run(raw, f"CREATE TABLE {large} AS SELECT /*+ REPARTITION(1) */ * FROM {S}.orders")
             run("large-files-full", BOUND_PROBES["full"][0].format(t=large))
             run("large-files-one-column", f"SELECT SUM(amount) FROM {large}")
+            _run(raw, f"DELETE FROM {large} WHERE id % 3 = 0")
+            run("large-files-deleted-rows", BOUND_PROBES["full"][0].format(t=large))
             _run(raw, f"DELETE FROM {small} WHERE id % 3 = 0")
             run("deleted-rows-full", BOUND_PROBES["full"][0].format(t=small))
             run("deleted-rows-day", BOUND_PROBES["one-day"][0].format(t=small), 0.01)
+            with raw.cursor() as cur:
+                for t in (small, large):
+                    cur.execute(f"DESCRIBE DETAIL {t}")
+                    details.append(dict(zip([c[0] for c in cur.description], cur.fetchone())))
             _run(raw, f"DELETE FROM {small} WHERE order_date > '2026-01-10'")
             old = BOUND_PROBES["full"][0].format(t=f"{small} VERSION AS OF 0")
             run("old-version-full", old)
             run("old-version-day", old + " WHERE order_date = '2026-03-01'")
+            run("old-version-deleted-rows", BOUND_PROBES["full"][0].format(t=f"{small} VERSION AS OF 1"))
         finally:
             for t in (small, large):
                 _run(raw, f"DROP TABLE IF EXISTS {t}")
@@ -822,7 +829,7 @@ def test_partition_bounds(databricks_engine, S):
     ]
     path = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "databricks-metadata-probe.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(rows, indent=1, default=str))
+    path.write_text(json.dumps({"rows": rows, "details": details}, indent=1, default=str))
     over = [(r["name"], r["read_bytes"], r["estimated_bytes"]) for r in rows if r["read_bytes"] > r["estimated_bytes"]]
     assert not over, f"read more than the estimate: {over}"
     assert not tighter, f"priced higher than expected (name, estimate, without lookups): {tighter}"

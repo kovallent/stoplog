@@ -19,8 +19,8 @@ from stoplog.adapters.databricks import (
     DatabricksAdapter,
     parse_explain_cost,
     plan_problem,
+    scan_bytes,
     single_query_problem,
-    whole_table_bytes,
 )
 from stoplog.adapters.snowflake import SnowflakeAdapter
 from stoplog.config import BigQueryConnection, DatabricksConnection, SnowflakeConnection, load_connection
@@ -849,9 +849,9 @@ def _scan_plan(*filters, table="main.sales.orders", extra=""):
     return head + "\n\n" + "\n".join(scans) + extra
 
 
-def _delta(size=10 * 1024**3, files=100, parts='["d"]'):
-    cols = ["format", "sizeInBytes", "numFiles", "partitionColumns"]
-    return (cols, [("delta", size, files, parts)])
+def _delta(size=10 * 1024**3, files=100, parts='["d"]', features='["appendOnly"]', stats=None):
+    cols = ["format", "sizeInBytes", "numFiles", "partitionColumns", "tableFeatures", "statistics"]
+    return (cols, [("delta", size, files, parts, features, stats)])
 
 
 def _bound_adapter(query_plan, lookup_plan=None, lookup=(2, 1_000_000, 524_288), leaves=1, detail=None, **kw):
@@ -873,7 +873,7 @@ def _bound_adapter(query_plan, lookup_plan=None, lookup=(2, 1_000_000, 524_288),
 
 
 ONE_DAY = "SELECT COUNT(status) FROM orders WHERE d = '2026-03-01'"
-WHOLE = whole_table_bytes(10 * 1024**3, 100)
+WHOLE = scan_bytes(10 * 1024**3, 100, 0)
 
 
 def _lookups(conns):
@@ -885,7 +885,7 @@ def test_databricks_table_is_priced_by_its_files_and_their_footers():
     e = ad.estimate("SELECT COUNT(status) FROM orders")
     assert e.ok and e.bytes == WHOLE > 10 * 1024**3 and not _lookups(conns)
     # Tiny files are read at most twice.
-    assert whole_table_bytes(1000, 10) == 2010
+    assert scan_bytes(1000, 10, 0) == 2010
 
 
 def test_databricks_partition_filter_is_priced_by_the_files_it_leaves():
@@ -940,20 +940,56 @@ def test_databricks_each_scan_needs_its_own_proof():
 
 
 @pytest.mark.parametrize(
+    "features, stats, vectors",
+    [
+        ('["deletionVectors"]', None, 2),  # not counted: any file may have one
+        (None, None, 2),
+        ('["deletionVectors"]', '{"numDeletionVectors": 1}', 1),
+        ('["deletionVectors"]', {"numDeletionVectors": 0}, 0),
+        ('["appendOnly"]', None, 0),
+    ],
+)
+def test_databricks_deletion_vectors_are_counted(features, stats, vectors):
+    """Live, a file with a deletion vector read about 2 MiB more."""
+    ad, _ = _bound_adapter(_scan_plan(DAY), detail=_delta(features=features, stats=stats))
+    assert ad.estimate(ONE_DAY).bytes == 1_534_288 + vectors * 2 * 1024**2
+
+
+@pytest.mark.parametrize(
     "sql",
     [
-        "SELECT COUNT(status) FROM orders VERSION AS OF 3 WHERE d = '2026-03-01'",
-        "SELECT COUNT(status) FROM orders TIMESTAMP AS OF '2026-01-01' WHERE d = '2026-03-01'",
         "SELECT COUNT(status) FROM orders_view WHERE d = '2026-03-01'",
         "SELECT COUNT(o.status) FROM orders o, orders_view v WHERE o.d = '2026-03-01'",
         "WITH orders AS (SELECT * FROM v2) SELECT COUNT(status) FROM orders WHERE d = '2026-03-01'",
     ],
 )
-def test_databricks_old_versions_and_views_keep_the_larger_size(sql):
-    """DESCRIBE DETAIL and a lookup see the current version, which can be smaller."""
+def test_databricks_views_keep_the_larger_size(sql):
+    """A view can read an older, larger version than the one DESCRIBE DETAIL sees."""
     ad, conns = _bound_adapter(_scan_plan(DAY))
     e = ad.estimate(sql)
     assert e.ok and e.bytes == 12 * 1024**3 and not _lookups(conns)
+
+
+@pytest.mark.parametrize("version", ["VERSION AS OF 3", "TIMESTAMP AS OF '2026-01-01'"])
+def test_databricks_older_versions_are_sized_by_their_own_files(version):
+    sql = f"SELECT COUNT(status) FROM orders {version} WHERE d = '2026-03-01'"
+    plans = {"query_plan": _scan_plan(DAY), "lookup_plan": _scan_plan("[]")}
+    ad, conns = _bound_adapter(**plans)
+    e = ad.estimate(sql)
+    assert e.ok and e.bytes == 1_534_288, e.error
+    (lookup,) = _lookups(conns)
+    assert "`orders` " in lookup and "AS OF" in lookup and " WHERE " not in lookup
+    # Read at two versions, every scan costs the larger one.
+    ad, _ = _bound_adapter(**plans, leaves=2)
+    e = ad.estimate(f"SELECT COUNT(a.status) FROM orders a JOIN orders {version} b ON a.id = b.id")
+    assert e.ok and e.bytes == 2 * WHOLE
+    for kw in (
+        {"lookup_timeout_seconds": 0},
+        {"lookup": RuntimeError("STATEMENT_TIMEOUT")},
+        {"lookup_plan": _scan_plan("[]", extra="\n\n(2) PhotonFilter\nInput [1]: [x#1]\n")},
+    ):
+        ad, _ = _bound_adapter(**{**plans, **kw})
+        assert not ad.estimate(sql).ok
 
 
 def test_databricks_detail_failure_keeps_the_plan_size():
