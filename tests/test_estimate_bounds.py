@@ -9,7 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from stoplog.adapters.mysql import STALE_STATS_MARGIN, MySQLAdapter, innodb_pages
+from stoplog.adapters.dremio import (
+    SCAN_MARGIN,
+    SCAN_SLACK_BYTES,
+    DremioAdapter,
+    compile_partition_filter,
+    partition_values,
+)
+from stoplog.adapters.mysql import STALE_STATS_MARGIN, MySQLAdapter, constant_conditions, innodb_pages
 from stoplog.adapters.postgres import INDEX_DESCENT_PAGES, PostgresAdapter
 
 META = (15_220_736, 1_589_248, 100_000)  # data_length, index_length, table_rows
@@ -88,7 +95,9 @@ FULL_ORDERS = math.ceil(math.ceil((ORDERS[2] + ORDERS[3]) / PAGE) * STALE_STATS_
 
 
 def _mysql(plan: dict, tables=(ORDERS,), auto_recalc="1", flavor="mysql"):
-    ad = MySQLAdapter(SimpleNamespace(database="shop", usd_per_tib=6.25), lambda: None)
+    ad = MySQLAdapter(
+        SimpleNamespace(database="shop", usd_per_tib=6.25, lookup_timeout_seconds=0, lookup_min_bytes=0), lambda: None
+    )
     ad.flavor = flavor
 
     def run(sql, params=None, **kw):
@@ -215,3 +224,173 @@ def test_mariadb_prices_the_same_way():
     plan = {"query_block": {"table": {**_table("ref", 3, "order_date"), "loops": 1}}}
     est = _mysql(plan, flavor="mariadb").estimate("SELECT * FROM orders WHERE order_date = '2026-01-01'")
     assert est.ok and est.bytes == FULL_ORDERS * PAGE
+
+
+# --- MySQL / MariaDB: measured index ranges ------------------------------------------
+
+BIG = ("shop", "orders", 15_220_736 * 100, 1_589_248 * 100, 10_000_000, "InnoDB", "")
+FULL_BIG = math.ceil(math.ceil((BIG[2] + BIG[3]) / PAGE) * STALE_STATS_MARGIN) + 1
+
+
+def _measured(query_ranges, probe_ranges=None, *, entries=50, pages=6, columns=None, access="range", ref=None, **conf):
+    """A MySQL adapter whose server describes and counts index ranges as given."""
+    settings = {"lookup_timeout_seconds": 1.0, "lookup_min_bytes": 0, **conf}
+    ad = MySQLAdapter(SimpleNamespace(database="shop", usd_per_tib=6.25, **settings), lambda: None)
+    t = {**_table(access, rows=40, key="d"), "used_key_parts": ["d"], "possible_keys": ["d"], "ref": ref}
+    counted: list[str] = []
+
+    def run(sql, params=None, **kw):
+        if sql.startswith("EXPLAIN"):
+            return [], [[json.dumps({"query_block": {"table": t}})]]
+        if sql.startswith("SELECT @@innodb_page_size"):
+            return [], [[PAGE, "shop", "1"]]
+        if "information_schema.columns" in sql:
+            return [], columns or [["id", "int", 0], ["d", "date", 0]]
+        if "information_schema.statistics" in sql:
+            return [], [["d", 1, "d", None, "BTREE"], ["primary", 1, "id", None, "BTREE"]]
+        return [], [list(BIG)]
+
+    def ranges(sql):
+        found = probe_ranges if sql.startswith("SELECT COUNT(*)") and probe_ranges is not None else query_ranges
+        return {("orders", "d"): found}
+
+    def count(table, key, where, seconds):
+        counted.append(where)
+        if isinstance(entries, Exception):
+            raise entries
+        return entries, pages
+
+    ad._run, ad._index_ranges, ad._count_range = run, ranges, count
+    ad.counted = counted
+    return ad
+
+
+DAY = "SELECT * FROM orders WHERE d = '2026-03-01' AND amount > 5"
+
+
+def test_mysql_index_range_is_priced_at_its_measured_entries():
+    ad = _measured({("(d = '2026-03-01')",)})
+    e = ad.estimate(DAY)
+    assert e.ok and "measured" in e.details["scans"][0]["priced_as"]
+    pages = e.bytes // PAGE
+    assert 50 * 2 + 6 <= pages < FULL_BIG / 50
+    assert ad.counted == ["d = '2026-03-01'"]  # only the comparison on the index's column
+
+
+@pytest.mark.parametrize(
+    "ad,sql",
+    [
+        (lambda: _measured({("(d = 1)",)}, {("(d = 2)",)}), DAY),  # the lookup reads another range
+        (lambda: _measured({("(d = 1)",), ("(d = 2)",)}), DAY),  # one alias, two different ranges
+        (lambda: _measured({()}), DAY),  # not a plain range
+        (lambda: _measured({("(d = 1) OR (12 more)",)}), DAY),  # the server cut the list short
+        (lambda: _measured({("(d = 1)",)}, entries=TimeoutError()), DAY),
+        (lambda: _measured({("(d = 1)",)}, entries=9_000_000), DAY),
+        (lambda: _measured({("(d = 1)",)}, columns=[["id", "int", 0], ["d", "date", 0], ["j", "json", 0]]), DAY),
+        (lambda: _measured({("(d = 1)",)}, columns=[["id", "int", 0], ["s", "varchar", 9000]]), DAY),
+        (lambda: _measured({("(d = 1)",)}, access="ref", ref=["shop.o.d"]), DAY),  # a join key, not a constant
+        (lambda: _measured({("(d = 1)",)}, lookup_timeout_seconds=0), DAY),
+        (lambda: _measured({("(d = 1)",)}, lookup_min_bytes=10**12), DAY),
+        (lambda: _measured({("(d = 1)",)}), "SELECT * FROM orders WHERE d = CURDATE()"),
+    ],
+)
+def test_mysql_range_without_proof_keeps_the_full_size(ad, sql):
+    e = ad().estimate(sql)
+    assert e.ok and e.bytes == FULL_BIG * PAGE, e.details
+
+
+def test_mysql_lookup_conditions_hold_only_columns_and_literals():
+    sql = (
+        "SELECT * FROM t a WHERE a.d >= DATE '2026-01-01' AND a.d < '2026-02-01' AND d IN (SELECT x FROM u) "
+        "AND a.d = b AND d = SLEEP(5) AND other = 3 AND d = @v AND d BETWEEN 1 AND 2"
+    )
+    got = {c.sql(dialect="mysql") for c in constant_conditions(sql, {"d"})}
+    assert got == {"d >= '2026-01-01'", "d < '2026-02-01'", "d BETWEEN 1 AND 2"}
+
+
+# --- Dremio: Iceberg partitions -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text,keeps,drops",
+    [
+        ('(not_null(ref(name="d")) and ref(name="d") == 5)', [{"d": 5}], [{"d": 6}]),
+        (
+            '((not_null(ref(name="d")) and ref(name="d") >= 5) and ref(name="d") <= 7)',
+            [{"d": 5}, {"d": 7}],
+            [{"d": 4}, {"d": 8}],
+        ),
+        ('(ref(name="d") == -5 or ref(name="d") > 9)', [{"d": -5}, {"d": 10}], [{"d": 9}]),
+        ('(ref(name="d") == 5 and ref(name="r") == 1)', [{"d": 5}, {"d": 5, "r": 1}, {}], [{"d": 5, "r": 2}, {"d": 4}]),
+    ],
+)
+def test_dremio_partition_filter(text, keeps, drops):
+    test, _ = compile_partition_filter(text)
+    assert all(test(r) for r in keeps) and not any(test(r) for r in drops)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "true", 'ref(name="d") != 5', 'not(ref(name="d") == 5)', 'ref(name="d") == "x"', 'ref(name="d") == 5.5', '(ref(name="d") == 5',
+     'ref(name="d") == 5)', 'ref(name="d") == 5 or ref(name="d") == 6 and ref(name="d") == 7', 'ref(name="d") == 5 ref(name="d") == 6'],
+)  # fmt: skip
+def test_dremio_partition_filter_refuses_what_it_does_not_know(text):
+    with pytest.raises(ValueError):
+        compile_partition_filter(text)
+
+
+def test_dremio_partition_values():
+    assert partition_values("{d=20456, r=eu}") == {"d": "20456", "r": "eu"}
+    for bad in ("d=1", "{d=1, d=2}", "{r=a, b, d=1}", "{r=a=b}", ""):
+        with pytest.raises(ValueError):
+            partition_values(bad)
+
+
+def _node(depth, op, args, rows=1000.0, row="INTEGER id, DATE d"):
+    return f"00-0{depth}{' ' * (4 + 2 * depth)}{op}({args}) : rowType = RecordType({row}): rowcount = {rows}, cumulative cost = {{1 rows}}, id = 1"
+
+
+def _dremio_plan(*, filters="", snapshot="1", expr='ref(name="d") == 5', row="INTEGER id, DATE d"):
+    scan = f"{filters}columns=[`id`, `d`], Table Function Type=[DATA_FILE_SCAN], table=[lake.t]"
+    listing = (
+        f"table=[lake.t], snapshot=[{snapshot}], columns=[`splits`], ManifestList Filter Expression =[{expr}], "
+        "manifestContent=[DATA]"
+    )
+    return "\n".join(
+        [_node(0, "Screen", ""), _node(1, "TableFunction", scan, row=row), _node(2, "IcebergManifestList", listing)]
+    )
+
+
+def _dremio(plan, partitions, current="1"):
+    ad = DremioAdapter(SimpleNamespace(context=None, usd_per_tib=6.25), transport=lambda *a, **k: {})
+    ad._explain = lambda sql: plan if sql == "Q" else _dremio_plan(snapshot=current)
+    ad._query = lambda sql, limit=0: ([], partitions)
+    return ad
+
+
+PARTS = [["{d=5}", 0, 10, 2], ["{d=6}", 0, 990, 3]]
+FULL_DREMIO = math.ceil(1000 * 13 * SCAN_MARGIN) + SCAN_SLACK_BYTES
+
+
+def test_dremio_pruned_partitions_are_counted_from_metadata():
+    e = _dremio(_dremio_plan(), PARTS).estimate("Q")
+    assert e.ok and e.bytes == math.ceil((10 + 2) * 13 * SCAN_MARGIN) + SCAN_SLACK_BYTES
+    assert e.details["scans"][0]["partition_rows"] == 10
+
+
+@pytest.mark.parametrize(
+    "plan,parts,current",
+    [
+        (_dremio_plan(expr='ref(name="d") != 5'), PARTS, "1"),
+        (_dremio_plan(), PARTS, "2"),  # the query reads another snapshot
+        (_dremio_plan(), [PARTS[0], ["{}", 1, 990, 3]], "1"),  # files from another partition spec
+        (_dremio_plan(), [["{d_month=5}", 0, 10, 2], ["{d_month=6}", 0, 990, 3]], "1"),  # a transform
+        (_dremio_plan(), [["{d=5, d=6}", 0, 10, 2]], "1"),
+        (_dremio_plan(), [], "1"),
+        (_dremio_plan(row="INTEGER id, VARCHAR(65536) note"), PARTS, "1"),
+    ],
+)
+def test_dremio_without_proof_keeps_the_full_size(plan, parts, current):
+    e = _dremio(plan, parts, current).estimate("Q")
+    assert e.ok and "partition_rows" not in e.details["scans"][0]
+    assert e.bytes >= FULL_DREMIO

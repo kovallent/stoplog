@@ -4,11 +4,18 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+- MySQL and MariaDB: constant index ranges on large tables are measured before pricing, with an index-only count limited to `lookup_timeout_seconds` (default 1; 0 turns it off) on tables of at least `lookup_min_bytes` (default 64 MiB). Anything that cannot be shown to be the query's own range keeps the full-table price.
+- Live Trino tests on storage-backed Iceberg and Hive catalogs, so Trino estimates are checked against `physicalInputBytes`.
+
 ### Changed
+- Dremio: a filter that prunes identity partitions of an Iceberg table is priced at the partitions left, read from table metadata (one day of a test table: 71 KB instead of 6.6 MB).
 - StarRocks string columns are sized at their average length only when their statistics were collected after the table's last load (an `ANALYZE` job in `information_schema.analyze_status` that started after the newest `partitions_meta.VISIBLE_VERSION_TIME`); otherwise at their declared length. Unbounded types (`JSON`, arrays) with stale statistics fail the estimate. Run `ANALYZE TABLE` after loads to keep string estimates tight.
 - StarRocks estimates size each scan at the rows of exactly the tablets the plan lists, counted live on the backends (`information_schema.be_tablets`, replicas at their partition's visible version), instead of the whole table or the largest partitions. Pruned partitions and point lookups are now estimated at the tablets they read: on the live probe table, a point lookup on a partitioned table dropped from 4.8 MB (whole table) to 1.2 MB, and a one-day filter to 0.5 MB on a server whose `SHOW TABLET` counts had not been refreshed (before, it fell back to 4.8 MB).
 
 ### Fixed
+- Trino estimates on file-based connectors could be far below what Trino read (2.8x for one column of many small files; 0 for `count(*)` on Hive), because small files are read whole. Iceberg scans are now sized from the table's file list, other file-based scans at every column's width. **Hive, Delta Lake and Hudi tables now need column statistics (`ANALYZE`) when cost rules are on.**
+- Dremio estimates for scans of a few rows could be a few bytes low; every scan now adds 1% + 4 KiB.
 - StarRocks estimates could be below what StarRocks read, by up to 58x, on three kinds of scan, found by new live probes: aggregate-key and unique-key tables whose loads were not yet compacted (the plan counts merged rows, the scan reads every version), columns with `UNKNOWN` statistics (planned at 1 byte), and string columns (the 4-byte offset per row was not counted). Columns without statistics are now sized at their declared type, unbounded types without statistics fail the estimate, and aggregate-key and unique-key tables fail the estimate when `be_tablets` cannot be read.
 - The pruned-scan bound no longer uses `SHOW TABLET` and `SHOW PARTITIONS`. Their row counts are refreshed every `tablet_stat_update_interval_second` (300 s by default), so they could trail a load; this is also why CI saw only zeros.
 

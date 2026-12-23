@@ -2,8 +2,12 @@
 
 - Pre-flight estimate: ``EXPLAIN (TYPE IO, FORMAT JSON)`` plans the query without
   running it and reports, per input table, the estimated rows and bytes the scan
-  outputs after predicate pushdown. Bytes are the sum over input tables, so the tier
-  is ``heuristic``. A connector without statistics reports ``NaN``; that is treated
+  outputs after predicate pushdown and column pruning. Those output bytes are not a
+  bound on file-based connectors: Trino reads a small file whole, whatever columns the
+  query needs (measured: 2.8x the output bytes). So an Iceberg scan is sized from the
+  table's own file list (``"t$files"``): the most bytes that files holding the planned
+  rows can have. Hive, Delta Lake and Hudi scans are sized at every column's width.
+  Bytes are the sum over input tables, and the tier is ``heuristic``. A connector without statistics reports ``NaN``; that is treated
   as "no estimate" and blocked when cost rules are on (fail-closed). Trino does not
   bill per query (Starburst Galaxy bills compute); the USD figure is a scan-price proxy.
 - Read-only at two layers: every query runs inside ``START TRANSACTION READ ONLY``
@@ -45,6 +49,50 @@ _SAFE_PROBE_ERRORS = (
 )
 PROBE_TABLE = "stoplog_preflight_probe"
 
+#: Connectors whose tables have a ``$files`` metadata table (``lakehouse`` only for its
+#: Iceberg tables; the lookup fails for the others, which are then sized by width).
+FILE_LIST_CONNECTORS = {"iceberg", "lakehouse"}
+#: Connectors that read files. A connector Stoplog cannot identify counts as one.
+FILE_CONNECTORS = FILE_LIST_CONNECTORS | {"hive", "delta_lake", "hudi", ""}
+#: Bytes Trino may read again per file and per 32 MiB of it (footer, page index,
+#: dictionaries: 53 KB per file measured), and the margin on the file sizes.
+FILE_REREAD_BYTES = 64 * 1024
+FILE_REREAD_SPAN = 32 * 1024**2
+FILE_MARGIN = 1.01
+#: Added per scan sized by column widths, for file headers and footers on small tables.
+WIDTH_SCAN_SLACK = 1024**2
+
+
+def files_bound_sql(table: str, row_counts: list[int | None]) -> str:
+    """The most bytes a scan of the Iceberg table `table` (quoted, without ``$files``)
+    can read, one column per row count; None means the whole table.
+
+    The plan says how many rows the files left after pruning hold, not which files they
+    are. Taking files in order of bytes per row until that many rows are covered (the
+    last one pro rata) gives at least the size of any set of files with that many rows.
+    Row-level delete files can be read once per data file, and the rows they hold may
+    have been subtracted from the planned count, so both are added."""
+    size = (
+        f"(file_size_in_bytes * DOUBLE '{FILE_MARGIN}' + least(file_size_in_bytes, BIGINT '{FILE_REREAD_BYTES}') "
+        f"* ceil(greatest(file_size_in_bytes, 1) / DOUBLE '{FILE_REREAD_SPAN}'))"
+    )
+    cols = []
+    for n in row_counts:
+        if n is None:
+            cols.append("sum(s)")
+        else:
+            left = f"(BIGINT '{int(n)}' + (SELECT r FROM del) - prior)"
+            cols.append(
+                f"sum(CASE WHEN r = 0 THEN s WHEN {left} <= 0 THEN 0 ELSE s * least(1, {left} / CAST(r AS double)) END)"
+            )
+    return (
+        f"WITH f AS (SELECT content, {size} AS s, record_count AS r FROM {table}), "
+        "del AS (SELECT coalesce(sum(s), 0) AS s, coalesce(sum(r), 0) AS r FROM f WHERE content <> 0), "
+        "d AS (SELECT s, r, coalesce(sum(r) OVER (ORDER BY s / greatest(r, 1) DESC, s DESC, r "
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS prior FROM f WHERE content = 0) "
+        "SELECT (SELECT s FROM del) * count(*), " + ", ".join(cols) + " FROM d"
+    )
+
 
 def _q(ident: str) -> str:
     return '"' + str(ident).replace('"', '""') + '"'
@@ -69,6 +117,7 @@ class TrinoAdapter(Adapter):
         self.conf = conf
         self._run = run_fn
         self._estimates: OrderedDict[str, int] = OrderedDict()
+        self._connectors: dict[str, str] | None = None
         self._lock = threading.Lock()
         self.default_catalog = conf.catalog
         self.default_db = conf.schema_ or ""
@@ -232,6 +281,59 @@ class TrinoAdapter(Adapter):
             counts[key] = counts.get(key, 0) + 1
         return counts
 
+    def _connector(self, catalog: str) -> str:
+        """The catalog's connector name, or "" when it cannot be read (then sized as files)."""
+        if self._connectors is None:
+            try:
+                _, rows = self._meta("SELECT catalog_name, connector_name FROM system.metadata.catalogs")
+                self._connectors = {str(c).lower(): str(n or "").lower() for c, n in rows}
+            except Exception:
+                return ""
+        return self._connectors.get(catalog.lower(), "")
+
+    def _time_travels(self, sql: str) -> bool:
+        """Whether the query reads an older snapshot (``FOR VERSION / TIMESTAMP AS OF``),
+        which the current file list does not describe."""
+        import sqlglot
+        from sqlglot import exp
+
+        return any(True for _ in sqlglot.parse_one(sql, read=self.dialect).find_all(exp.Version))
+
+    def _physical_bytes(self, name: tuple[str, str, str], scans: list[dict[str, Any]], *, current: bool) -> None:
+        """Raise each scan's bytes from what it outputs to what it can read from files."""
+        catalog, schema, table = name
+        connector = self._connector(catalog)
+        if connector not in FILE_CONNECTORS:
+            return
+        # The planner may report fractional rows; count them up.
+        rows = [None if sc["rows"] is None else math.ceil(sc["rows"]) for sc in scans]
+        if current and connector in FILE_LIST_CONNECTORS | {""}:
+            try:
+                _, out = self._meta(files_bound_sql(f"{_q(catalog)}.{_q(schema)}.{_q(table + '$files')}", rows))
+                deletes, *sizes = out[0]
+                bounds = [_num(v if v is not None else 0) for v in sizes]
+                extra = _num(deletes)
+                if extra is not None and len(bounds) == len(scans) and all(b is not None and b >= 0 for b in bounds):
+                    for sc, b in zip(scans, bounds):
+                        sc["output_bytes"], sc["bytes"] = sc["bytes"], math.ceil((b or 0) + extra)
+                        sc["sized_by"] = "file list"
+                    return
+            except Exception:
+                pass  # not an Iceberg table, or its file list is not readable: use widths
+        _, out = self._meta(f"EXPLAIN (TYPE IO, FORMAT JSON) SELECT * FROM {_q(catalog)}.{_q(schema)}.{_q(table)}")
+        full = [i.get("estimate") or {} for i in json.loads(out[0][0]).get("inputTableColumnInfos") or []]
+        full_bytes = sum(_num(e.get("outputSizeInBytes")) or math.inf for e in full) if full else 0
+        full_rows = sum(_num(e.get("outputRowCount")) or 0 for e in full)
+        for sc, n in zip(scans, rows):
+            if n is None or (n > 0 and (full_rows <= 0 or not math.isfinite(full_bytes))):
+                raise ValueError(
+                    f"no column statistics for every column of {catalog}.{schema}.{table}, so what a scan reads "
+                    "from its files cannot be bounded; run ANALYZE (fail-closed)"
+                )
+            by_width = math.ceil(n * full_bytes / full_rows) if n else 0
+            sc["output_bytes"], sc["bytes"] = sc["bytes"], max(sc["bytes"], by_width) + WIDTH_SCAN_SLACK
+            sc["sized_by"] = "all column widths"
+
     def estimate(self, sql: str) -> CostEstimate:
         try:
             _, rows = self._meta("EXPLAIN (TYPE IO, FORMAT JSON) " + sql)
@@ -239,16 +341,13 @@ class TrinoAdapter(Adapter):
         except Exception as e:
             return CostEstimate.failed("trino.explain_io", f"{type(e).__name__}: {str(e)[:300]}")
         inputs = doc.get("inputTableColumnInfos") or []
-        # EXPLAIN (TYPE IO) lists each table (and constraint) once, even when the query
-        # scans it several times (a self-join, a UNION ALL of the same table). Count the
-        # references in the SQL and scale up, so a repeated scan is never under-counted.
-        refs = self._table_references(sql)
-        per_table: dict[str, list[int]] = {}
+        per_table: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         scans: list[dict[str, Any]] = []
         for info in inputs:
             t = info.get("table") or {}
             st = t.get("schemaTable") or {}
-            name = f"{t.get('catalog')}.{st.get('schema')}.{st.get('table')}"
+            key = (str(t.get("catalog")), str(st.get("schema")), str(st.get("table")))
+            name = ".".join(key)
             est = info.get("estimate") or {}
             nbytes, nrows = _num(est.get("outputSizeInBytes")), _num(est.get("outputRowCount"))
             if nbytes is None:
@@ -256,16 +355,26 @@ class TrinoAdapter(Adapter):
                     "trino.explain_io",
                     f"no size statistics for {name} (the connector reported NaN); run ANALYZE or use a connector with statistics",
                 )
-            per_table.setdefault(name.lower(), []).append(int(nbytes))
-            scans.append({"table": name, "rows": nrows, "bytes": int(nbytes)})
+            scan = {"table": name, "rows": nrows, "bytes": int(nbytes)}
+            per_table.setdefault(key, []).append(scan)
+            scans.append(scan)
+        # EXPLAIN (TYPE IO) lists each table (and constraint) once, even when the query
+        # scans it several times (a self-join, a UNION ALL of the same table). Count the
+        # references in the SQL and scale up, so a repeated scan is never under-counted.
+        refs = self._table_references(sql)
         total = 0
-        for name, sizes in per_table.items():
-            n = refs.get(name, 0)
-            total += max(sum(sizes), max(sizes) * n)
-            if n > len(sizes):
-                for sc in scans:
-                    if sc["table"].lower() == name:
+        try:
+            current = not self._time_travels(sql)
+            for key, found in per_table.items():
+                self._physical_bytes(key, found, current=current)
+                sizes = [sc["bytes"] for sc in found]
+                n = refs.get(".".join(key).lower(), 0)
+                total += max(sum(sizes), max(sizes) * n)
+                if n > len(sizes):
+                    for sc in found:
                         sc["references"] = n
+        except Exception as e:
+            return CostEstimate.failed("trino.explain_io", f"{type(e).__name__}: {str(e)[:300]}")
         if doc.get("outputTableColumnInfos") or doc.get("outputTable"):
             stype = "WRITE"
         else:
@@ -284,7 +393,7 @@ class TrinoAdapter(Adapter):
             details={
                 "scans": scans,
                 "usd_per_tib": self.conf.usd_per_tib,
-                "note": "Estimated scan output bytes from EXPLAIN (TYPE IO). Trino does not bill per query; USD is a scan-price proxy.",
+                "note": "Rows from EXPLAIN (TYPE IO), sized by what their files can hold (file-based connectors) or by scan output. Trino does not bill per query; USD is a scan-price proxy.",
             },
         )
 

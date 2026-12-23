@@ -68,7 +68,8 @@ Then run `stoplog doctor --policy policies.yaml`.
 
 - **Source:** `EXPLAIN (TYPE IO, FORMAT JSON)` reports, per input table, the estimated rows and bytes the scan outputs after predicate pushdown and column pruning. EXPLAIN IO lists a table once however often the query scans it, so Stoplog uses the larger of the listed sum and the largest entry × the table's references in the SQL.
 - **Fails closed:** a connector without statistics reports `NaN`, and cost rules block the query. Run `ANALYZE` (Hive, Iceberg, Delta) on the tables the agent reads.
-- **Not yet measured.** CI runs Trino on the `tpch` generator, which reports no input bytes, so estimates are recorded but not checked against a counter. A storage-backed catalog in CI is on the roadmap.
+- **File-based connectors:** those output bytes are not what Trino reads, because small files are read whole. Iceberg scans are sized from the table's file list (`"t$files"`), so the read-only user needs `SELECT` on it; Hive, Delta Lake and Hudi scans at the width of every column, which needs column statistics (`ANALYZE`).
+- **Measured live** on Iceberg and Hive tables against `physicalInputBytes` (40 probes): no estimate is below what Trino read; the closest ratio is 1.01. Delta Lake and Hudi are untested.
 - **Tier:** `heuristic`. Trino does not bill per query (Starburst Galaxy bills compute), so USD is a scan-price proxy.
 
 Details: [`docs/COST_ESTIMATES.md`](../COST_ESTIMATES.md#trino).

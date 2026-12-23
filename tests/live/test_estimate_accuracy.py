@@ -8,7 +8,7 @@ $STOPLOG_LIVE_REPORT_DIR/estimate-accuracy-<engine>.json (CI prints it).
 The rule is the same as on the cloud warehouses: an estimate as tight as the planner
 allows, but never below what the query reads, by the engine's own counter (see each
 measure() in conftest.py). Trino's tpch connector generates data and reports no input
-bytes, so Trino's rows are recorded only.
+bytes, so those rows are recorded only; its Iceberg and Hive probes are asserted.
 """
 
 from __future__ import annotations
@@ -144,3 +144,85 @@ def test_mysql_estimate_fails_closed_without_automatic_statistics(request, engin
     assert not est.ok and "STATS_AUTO_RECALC" in est.error
     # A unique-key lookup is sized from the table's statistics too, so it fails as well.
     assert not engine.make("ro").estimate("SELECT * FROM stoplog_test.frozen WHERE id = 1").ok
+
+
+@pytest.mark.parametrize("engine_name", MYSQL_FAMILY)
+def test_mysql_measured_index_ranges(request, engine_name):
+    """Index ranges built from constants are measured (lookup_timeout_seconds): never below
+    the pages the query reads, much tighter where few entries match, and at the full size
+    where the range cannot be shown to be the query's own."""
+    engine = request.getfixturevalue(f"{engine_name}_engine")
+    conn, cur = _admin_cursor(engine)
+    for stmt in (
+        "DROP TABLE IF EXISTS stoplog_test.events",
+        "CREATE TABLE stoplog_test.events (id INT PRIMARY KEY, tenant INT, d DATETIME, s VARCHAR(40), v INT, "
+        "KEY td (tenant, d), KEY s (s), KEY pre (s(3)))",
+        "INSERT INTO stoplog_test.events SELECT id, id % 50, TIMESTAMP(order_date) + INTERVAL id SECOND, "
+        "CONCAT(CHAR(97 + id % 26), id), id % 9 FROM stoplog_test.orders",
+        "DROP TABLE IF EXISTS stoplog_test.purge_lag",
+        "CREATE TABLE stoplog_test.purge_lag (id INT PRIMARY KEY, d DATE, pad CHAR(100), KEY (d))",
+        "INSERT INTO stoplog_test.purge_lag SELECT id, order_date, 'x' FROM stoplog_test.orders",
+        "ANALYZE TABLE stoplog_test.events, stoplog_test.purge_lag",
+    ):
+        cur.execute(stmt)
+        cur.fetchall()
+    measure, _ = ACCURACY[engine_name]
+    ro = engine.make("ro", lookup_min_bytes=0, lookup_timeout_seconds=5)
+    off = engine.make("ro", lookup_min_bytes=0, lookup_timeout_seconds=0)
+    e, o = "stoplog_test.events", "stoplog_test.orders"
+    measured = {
+        "tenant-day": f"SELECT * FROM {e} WHERE tenant = 3 AND d >= '2026-03-01' AND d < '2026-03-02'",
+        "in-list": f"SELECT v FROM {e} WHERE tenant IN (3, 4) AND d = '2026-03-01'",
+    }
+    either = {
+        "one-day": f"SELECT * FROM {o} WHERE order_date = '2026-03-01'",
+        "hot-key": "SELECT * FROM stoplog_test.skewed FORCE INDEX (d) WHERE d = DATE '2026-06-01'",
+        "prefix-index": f"SELECT * FROM {e} FORCE INDEX (pre) WHERE s = 'c28'",
+        "like-with-residual": f"SELECT * FROM {e} FORCE INDEX (s) WHERE s LIKE 'c1%2'",
+        "first-column-only": f"SELECT * FROM {e} FORCE INDEX (td) WHERE tenant = 3 AND v = 1",
+        "computed-bound": f"SELECT * FROM {o} WHERE order_date >= '2026-03-01' - INTERVAL 3 DAY AND order_date < '2026-03-01'",
+        "same-alias-twice": f"SELECT amount FROM {o} o WHERE o.order_date = '2026-03-01' UNION ALL "
+        f"SELECT amount FROM {o} o WHERE o.order_date >= '2026-05-01' AND o.order_date < '2026-05-20'",
+    }
+    # An open snapshot keeps deleted rows' index entries, which a scan still walks through.
+    old, old_cur = _admin_cursor(engine)
+    old_cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+    old_cur.execute("SELECT count(*) FROM stoplog_test.purge_lag")
+    cur.execute("DELETE FROM stoplog_test.purge_lag WHERE d BETWEEN '2026-02-01' AND '2026-05-01'")
+    either["deleted-rows"] = (
+        "SELECT * FROM stoplog_test.purge_lag FORCE INDEX (d) WHERE d BETWEEN '2026-02-01' AND '2026-03-01'"
+    )
+    try:
+        for name, sql in {**measured, **either}.items():
+            est, full = ro.estimate(sql), off.estimate(sql)
+            actual = measure(sql)
+            assert est.ok and full.ok, (name, est.error, full.error)
+            assert actual["bytes"] <= est.bytes <= full.bytes, (name, est.bytes, actual, est.details)
+            if name in measured:
+                assert "measured" in est.details["scans"][0]["priced_as"], (name, est.details)
+                assert est.bytes * 5 < full.bytes, (name, est.bytes, full.bytes)
+    finally:
+        old.rollback()
+        old.close()
+        conn.close()
+
+
+def _tighter(engine, names: dict[str, float]) -> None:
+    """The named accuracy probes are estimated at no more than this many times the read."""
+    measure, probes = ACCURACY[engine.name]
+    adapter = engine.make("ro")
+    for name, most in names.items():
+        est, actual = adapter.estimate(probes[name]), measure(probes[name])
+        assert est.ok, (name, est.error)
+        assert actual["bytes"] <= est.bytes <= actual["bytes"] * most, (name, est.bytes, actual["bytes"], est.details)
+
+
+def test_dremio_partition_filters_are_sized_at_their_partitions(dremio_engine):
+    _tighter(dremio_engine, {"iceberg-day": 1.5, "iceberg-day-range": 1.5, "iceberg-day-in": 1.5})
+
+
+def test_trino_partition_filters_are_sized_at_their_files(trino_engine):
+    _tighter(
+        trino_engine,
+        {"iceberg-full-scan": 1.3, "iceberg-partitioned-one-column": 1.3, "iceberg-partitioned-one-month": 1.6},
+    )

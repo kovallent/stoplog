@@ -397,6 +397,24 @@ def trino_engine() -> Engine:
         "CREATE TABLE memory.stoplog_test.scratch (x integer)",
         "DROP TABLE IF EXISTS memory.stoplog_test.mem_orders",
         "CREATE TABLE memory.stoplog_test.mem_orders AS SELECT * FROM tpch.sf1.orders WHERE orderkey <= 2000000",
+        # Storage-backed tables, whose scans report the bytes read from files: two large
+        # files, one small file per month, and one with row-level deletes.
+        "CREATE SCHEMA IF NOT EXISTS lake.stoplog_test",
+        "DROP TABLE IF EXISTS lake.stoplog_test.orders",
+        "CREATE TABLE lake.stoplog_test.orders AS SELECT * FROM tpch.sf1.orders",
+        "DROP TABLE IF EXISTS lake.stoplog_test.orders_p",
+        "CREATE TABLE lake.stoplog_test.orders_p WITH (partitioning = ARRAY['month(orderdate)']) AS "
+        "SELECT * FROM tpch.sf1.orders",
+        "DROP TABLE IF EXISTS lake.stoplog_test.orders_d",
+        "CREATE TABLE lake.stoplog_test.orders_d AS SELECT * FROM tpch.sf1.orders WHERE orderkey < 1000000",
+        "DELETE FROM lake.stoplog_test.orders_d WHERE custkey % 7 = 1",
+        "DELETE FROM lake.stoplog_test.orders_d WHERE custkey % 11 = 1",
+        "CREATE SCHEMA IF NOT EXISTS hive.stoplog_test",
+        "DROP TABLE IF EXISTS hive.stoplog_test.orders_p",
+        "CREATE TABLE hive.stoplog_test.orders_p WITH (partitioned_by = ARRAY['m']) AS SELECT orderkey, custkey, "
+        "totalprice, comment, orderdate, CAST(year(orderdate) * 100 + month(orderdate) AS integer) AS m "
+        "FROM tpch.sf1.orders",
+        "ANALYZE hive.stoplog_test.orders_p",
     ]:
         run_admin(stmt)
 
@@ -427,10 +445,9 @@ def trino_engine() -> Engine:
             "source": "query stats: physicalInputBytes, else processedBytes",
         }
 
-    ACCURACY["trino"] = (
-        measure,
-        accuracy_probes(
-            "tpch.sf1.orders",
+    def trino_probes(table: str) -> dict[str, str]:
+        return accuracy_probes(
+            table,
             id="orderkey",
             cust="custkey",
             amount="totalprice",
@@ -438,8 +455,27 @@ def trino_engine() -> Engine:
             lit=lambda d: f"DATE '{d}'",
             day="1995-03-01",
             month=("1995-03-01", "1995-04-01"),
-        ),
-    )
+        )
+
+    lake, hive = "lake.stoplog_test", "hive.stoplog_test"
+    probes = trino_probes("tpch.tiny.orders")  # generated data: no input bytes to compare with
+    for label, table in (
+        ("iceberg", f"{lake}.orders"),
+        ("iceberg-partitioned", f"{lake}.orders_p"),
+        ("iceberg-deletes", f"{lake}.orders_d"),
+        ("hive-partitioned", f"{hive}.orders_p"),
+    ):
+        probes.update({f"{label}-{k}": v for k, v in trino_probes(table).items()})
+        probes[f"{label}-count"] = f"SELECT count(*) FROM {table}"
+        # Aggregated, so the client does not fetch millions of rows.
+        probes[f"{label}-two-columns-union"] = (
+            f"SELECT sum(x) FROM (SELECT orderkey AS x FROM {table} UNION ALL SELECT custkey FROM {table}) AS u"
+        )
+        probes[f"{label}-full-scan"] = (
+            f"SELECT max(orderkey), max(custkey), max(totalprice), max(comment), max(orderdate) FROM {table}"
+        )
+    probes["hive-partitioned-one-partition"] = f"SELECT custkey FROM {hive}.orders_p WHERE m = 199503"
+    ACCURACY["trino"] = (measure, probes)
 
     return Engine(
         "trino",
@@ -1263,6 +1299,33 @@ def dremio_engine() -> Engine:
     ]:
         run_admin(stmt)
 
+    # A file source whose tables are real Iceberg tables ($scratch tables are not), for
+    # estimates that read partition sizes from table metadata.
+    try:
+        probe._call(
+            "POST",
+            "/api/v3/catalog",
+            {
+                "entityType": "source",
+                "name": "lake",
+                "type": "NAS",
+                "config": {"path": "/tmp", "defaultCtasFormat": "ICEBERG"},
+            },
+        )
+    except AdapterError as e:
+        if "exist" not in str(e).lower() and "HTTP 409" not in str(e):
+            raise
+    for t, layout, where in (
+        ("stoplog_day", "PARTITION BY (order_date)", ""),
+        ("stoplog_two", "PARTITION BY (customer_id, order_date)", "WHERE id <= 3000"),
+        ("stoplog_month", "PARTITION BY (MONTH(order_date))", "WHERE id <= 20000"),
+        ("stoplog_evolved", "", "WHERE id <= 1000"),
+    ):
+        run_admin(f"DROP TABLE IF EXISTS lake.{t}")
+        run_admin(f"CREATE TABLE lake.{t} {layout} AS SELECT * FROM $scratch.orders {where}")
+    run_admin("ALTER TABLE lake.stoplog_evolved ADD PARTITION FIELD order_date")
+    run_admin("INSERT INTO lake.stoplog_evolved SELECT * FROM $scratch.orders WHERE id BETWEEN 1001 AND 3000")
+
     def make(identity: str = "ro", **kw):
         if identity == "admin":
             return DremioAdapter.connect(conf("admin", DREMIO_ADMIN_PASSWORD, **kw))
@@ -1300,6 +1363,19 @@ def dremio_engine() -> Engine:
         "$scratch.orders_p", lit=lambda d: f"DATE '{d}'", day="2026-01-05", month=("2026-01-01", "2026-02-01")
     )
     probes.update({f"partitioned-{k}": part[k] for k in ("point-lookup", "one-day", "one-month")})
+    day = "order_date = DATE '2026-01-05'"
+    probes.update(
+        {
+            "iceberg-day": f"SELECT * FROM lake.stoplog_day WHERE {day}",
+            "iceberg-day-and-customer": f"SELECT * FROM lake.stoplog_day WHERE {day} AND customer_id = 4",
+            "iceberg-day-range": "SELECT * FROM lake.stoplog_day WHERE order_date BETWEEN DATE '2026-01-05' AND DATE '2026-01-07'",
+            "iceberg-day-in": "SELECT * FROM lake.stoplog_day WHERE order_date IN (DATE '2026-01-05', DATE '2026-02-07')",
+            "iceberg-day-or-customer": f"SELECT count(*) FROM lake.stoplog_day WHERE {day} OR customer_id = 3",
+            "iceberg-two-columns": f"SELECT * FROM lake.stoplog_two WHERE {day} AND customer_id = 4",
+            "iceberg-month-transform": f"SELECT * FROM lake.stoplog_month WHERE {day}",
+            "iceberg-evolved": f"SELECT * FROM lake.stoplog_evolved WHERE {day}",
+        }
+    )
     ACCURACY["dremio"] = (measure, probes)
 
     return Engine(

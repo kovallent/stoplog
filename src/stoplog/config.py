@@ -189,6 +189,12 @@ class MySQLConnection(_Strict):
     read_only: bool = True
     usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
     allow_write_grants: bool = False
+    #: Price an index range by measuring it: a capped, index-only COUNT(*) over the same
+    #: range before the query. At most this many seconds each; 0 turns it off, and every
+    #: filtered table is then priced at its full size.
+    lookup_timeout_seconds: float = Field(default=1.0, ge=0, le=30)
+    #: Only for tables at least this big; smaller ones are priced at their full size.
+    lookup_min_bytes: int = Field(default=64 * 1024**2, ge=0)
 
 
 class SQLServerConnection(_Strict):

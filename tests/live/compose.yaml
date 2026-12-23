@@ -47,6 +47,8 @@ services:
     volumes:
       - ./trino/etc/access-control.properties:/etc/trino/access-control.properties:ro
       - ./trino/etc/rules.json:/etc/trino/rules.json:ro
+      - ./trino/catalog/lake.properties:/etc/trino/catalog/lake.properties:ro
+      - ./trino/catalog/hive.properties:/etc/trino/catalog/hive.properties:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
       interval: 3s

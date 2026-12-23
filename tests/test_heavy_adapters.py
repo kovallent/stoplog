@@ -11,7 +11,7 @@ import math
 import pytest
 
 from stoplog.adapters.base import AdapterError, PreflightError
-from stoplog.adapters.dremio import DremioAdapter, _row_width, parse_plan, scans_of
+from stoplog.adapters.dremio import SCAN_MARGIN, SCAN_SLACK_BYTES, DremioAdapter, _row_width, parse_plan, scans_of
 from stoplog.adapters.mysql import grant_problems
 from stoplog.adapters.oracle import OracleAdapter
 from stoplog.adapters.sqlserver import parse_showplan
@@ -252,7 +252,7 @@ def test_dremio_estimate_resizes_filtered_scans():
 
     e = _dremio(Replan(admin=True), allow_admin=True).estimate("SELECT id FROM orders WHERE amount > 5")
     assert e.ok, e.error
-    assert e.bytes == 200000 * 21 and e.statement_type == "SELECT"
+    assert e.bytes == math.ceil(200000 * 21 * SCAN_MARGIN) + SCAN_SLACK_BYTES and e.statement_type == "SELECT"
 
 
 _SR_NOSTATS = """PLAN FRAGMENT 0(F00)

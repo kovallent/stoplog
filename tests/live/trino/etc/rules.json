@@ -1,7 +1,7 @@
 {
   "catalogs": [
     {"user": "admin|stoplog_rw", "allow": "all"},
-    {"user": "stoplog_ro", "catalog": "(tpch|memory|system)", "allow": "read-only"}
+    {"user": "stoplog_ro", "catalog": "(tpch|memory|system|lake|hive)", "allow": "read-only"}
   ],
   "schemas": [
     {"user": "admin|stoplog_rw", "owner": true},
