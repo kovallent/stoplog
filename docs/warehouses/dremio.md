@@ -45,8 +45,9 @@ Then run `stoplog doctor --policy policies.yaml`.
 ## 4. Cost estimates and accuracy
 
 - **Source:** `EXPLAIN PLAN FOR` gives each scan's rows and columns; bytes = rows × a width per column type as Dremio holds it in Arrow (4 for `INTEGER`, 8 for `BIGINT`, `DOUBLE`, `TIMESTAMP` and `DATE`, 16 for `DECIMAL`, 32 for strings and binaries) plus validity bits.
-- **Whole-table estimates.** A scan's rows are reported after pushed-down filters, which would under-count what it reads, so a filtered scan is planned again without the filter and counted at full size. Iceberg manifest pruning happens at run time, so the plan offers nothing tighter that is still a bound. Point lookups and narrow filters are priced as full scans of their columns.
-- **Measured live** (seven query shapes against Dremio's job bytes): no estimate is below what Dremio read; the closest ratio is 1.015.
+- **Whole-table estimates, except pruned Iceberg partitions.** A scan's rows are reported after pushed-down filters, which would under-count what it reads, so a filtered scan is counted at full size. When the filter prunes identity partitions of an Iceberg table on integer or date columns, the scan is counted at the rows of the partitions left, read from the table's metadata. Scans that read a string column keep the full size.
+- **Strings are counted at 32 bytes,** so tables with long text can read more than the estimate (11x on 500-byte strings).
+- **Measured live** (18 probes against Dremio's job bytes): no estimate is below what Dremio read; the closest ratio is 1.03. One day of a partitioned table: 1.09.
 - An unknown leaf node fails the estimate. Dremio's `io` cost is 0 for Iceberg tables, so it is not used.
 - **Tier:** `heuristic`. Dremio does not bill per query, so USD is a scan-price proxy.
 

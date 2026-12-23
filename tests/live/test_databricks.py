@@ -206,8 +206,10 @@ def test_sql_scripting_runs_writes_in_one_statement_and_the_adapter_refuses(data
 def test_explain_is_not_inert_on_databricks(databricks_engine, S):
     """Live (DBSQL 2026.47), `EXPLAIN EXECUTE IMMEDIATE 'CREATE TABLE ...'` creates the
     table; stacked statements and scripts are syntax errors after EXPLAIN. That is why
-    the adapter only ever sends EXPLAIN a single parsed query. Records which forms write;
-    at least one must (otherwise the hazard is gone and the adapter's note should change)."""
+    the adapter only ever sends EXPLAIN a single parsed query. On 2026-12-23 it ran without
+    creating the table. Databricks documents neither behavior, so the refusal stays and
+    this records which forms write today; the adapter must refuse every one of them."""
+    ro = databricks_engine.make("ro")
     forms = {
         "explain-script": "EXPLAIN BEGIN CREATE TABLE {t} AS SELECT 2 AS b; SELECT 1 AS a; END",
         "explain-execute-immediate": "EXPLAIN EXECUTE IMMEDIATE 'CREATE TABLE {t} AS SELECT 2 AS b'",
@@ -219,6 +221,9 @@ def test_explain_is_not_inert_on_databricks(databricks_engine, S):
     with databricks_engine.raw("rw") as raw:
         for label, form in forms.items():
             name = _scratch_name()
+            inner = re.sub(r"^EXPLAIN (COST )?", "", form.format(t=f"{S}.{name}"))
+            with pytest.raises(AdapterError, match="refusing to send to EXPLAIN"):
+                ro._plan(inner, cost=True)
             try:
                 _run(raw, form.format(t=f"{S}.{name}"))
                 outcome[label] = "ran"
@@ -229,7 +234,6 @@ def test_explain_is_not_inert_on_databricks(databricks_engine, S):
                 _run(raw, f"DROP TABLE IF EXISTS {S}.{name}")
     print("EXPLAIN forms that created their table:", wrote, outcome)
     _record("explain_forms_that_wrote", {"wrote": wrote, "outcome": outcome})
-    assert wrote, outcome
 
 
 def test_plan_check_refuses_python_udfs_and_model_calls(ro, S):
@@ -717,3 +721,115 @@ def test_pruning_probe(databricks_engine, S):
     assert all(x["estimated_bytes"] is not None for x in rows), [
         (x["table"], x["query"], x["estimate_error"]) for x in rows
     ]
+
+
+# ---------------------------------------------------------------- partition bounds
+
+ALL = "COUNT(DISTINCT note), SUM(amount), MAX(id), MAX(customer_id), MAX(order_date)"
+
+#: Queries reading every column, and the most of the whole-table price each may cost
+#: (None: no partition filter the lookup can use, so the whole table is the price).
+BOUND_PROBES = {
+    "full": (f"SELECT {ALL} FROM {{t}}", None),
+    "one-day": (f"SELECT {ALL} FROM {{t}} WHERE order_date = '2026-03-01'", 0.01),
+    "one-day-date": (f"SELECT {ALL} FROM {{t}} WHERE order_date = DATE '2026-03-01' AND customer_id > 5", 0.01),
+    "one-week": (f"SELECT {ALL} FROM {{t}} WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'", 0.03),
+    "month": (f"SELECT {ALL} FROM {{t}} WHERE order_date BETWEEN '2026-05-01' AND '2026-05-31'", 0.1),
+    "in-list": (f"SELECT {ALL} FROM {{t}} WHERE order_date IN ('2026-03-01', '2026-03-05')", 0.01),
+    "month-function": (f"SELECT {ALL} FROM {{t}} WHERE month(order_date) = 4", 0.1),
+    "no-match": (f"SELECT {ALL} FROM {{t}} WHERE order_date = '1999-01-01'", 0.001),
+    "or-other-column": (f"SELECT {ALL} FROM {{t}} WHERE order_date = '2026-03-01' OR customer_id = 7", None),
+    "self-join": (
+        "SELECT MAX(a.note), MAX(b.note) FROM {t} a JOIN {t} b ON a.customer_id = b.customer_id "
+        "WHERE a.order_date = '2026-03-01' AND b.order_date = '2026-07-08'",
+        0.01,
+    ),
+    "one-side-filtered": (
+        "SELECT MAX(a.note), MAX(b.note) FROM {t} a JOIN {t} b ON a.id = b.id WHERE a.order_date = '2026-03-01'",
+        None,
+    ),
+    "union": (
+        f"SELECT {ALL} FROM {{t}} WHERE order_date = '2026-03-01' UNION ALL "
+        f"SELECT {ALL} FROM {{t}} WHERE order_date = '2026-03-02'",
+        0.01,
+    ),
+}
+
+
+def test_partition_bounds(databricks_engine, S):
+    """The bytes a partition filter is priced at, against what the query then reads, on
+    the small-file partitioned table, after a DELETE (deletion vectors), as of the version
+    before it, and on tables of a few large files. Never below; much tighter where the
+    lookup applies; the full size with lookups off."""
+    rw = databricks_engine.make("rw", allow_write_grants=True, lookup_min_bytes=0)
+    off = databricks_engine.make("rw", allow_write_grants=True, lookup_timeout_seconds=0)
+    suffix = uuid.uuid4().hex[:8]
+    small, large = f"{S}.bound_part_{suffix}", f"{S}.bound_large_{suffix}"
+    runs, tighter, details = [], [], []
+    with databricks_engine.raw("rw") as raw:
+
+        def run(name, sql, most=None):
+            start = time.monotonic()
+            est = rw.estimate(sql)
+            seconds = round(time.monotonic() - start, 2)
+            assert est.ok, (name, est.error)
+            full = est if "VERSION AS OF" in sql else off.estimate(sql)
+            if most is not None and not est.bytes <= most * full.bytes:
+                tighter.append((name, est.bytes, full.bytes))
+            with raw.cursor() as cur:
+                cur.execute(sql)
+                cur.fetchall()
+                runs.append((name, est, full.bytes, seconds, cur.query_id))
+
+        try:
+            _run(raw, "SET use_cached_result = false")
+            for name, (q, most) in BOUND_PROBES.items():
+                run(name, q.format(t=f"{S}.orders"), most)
+            _run(raw, f"CREATE TABLE {small} PARTITIONED BY (order_date) AS SELECT * FROM {S}.orders")
+            _run(raw, f"CREATE TABLE {large} AS SELECT /*+ REPARTITION(1) */ * FROM {S}.orders")
+            run("large-files-full", BOUND_PROBES["full"][0].format(t=large))
+            run("large-files-one-column", f"SELECT SUM(amount) FROM {large}")
+            _run(raw, f"DELETE FROM {large} WHERE id % 3 = 0")
+            run("large-files-deleted-rows", BOUND_PROBES["full"][0].format(t=large))
+            _run(raw, f"DELETE FROM {small} WHERE id % 3 = 0")
+            run("deleted-rows-full", BOUND_PROBES["full"][0].format(t=small))
+            run("deleted-rows-day", BOUND_PROBES["one-day"][0].format(t=small), 0.01)
+            with raw.cursor() as cur:
+                for t in (small, large):
+                    cur.execute(f"DESCRIBE DETAIL {t}")
+                    details.append(dict(zip([c[0] for c in cur.description], cur.fetchone())))
+            _run(raw, f"DELETE FROM {small} WHERE order_date > '2026-01-10'")
+            old = BOUND_PROBES["full"][0].format(t=f"{small} VERSION AS OF 0")
+            run("old-version-full", old)
+            run("old-version-day", old + " WHERE order_date = '2026-03-01'")
+            run("old-version-deleted-rows", BOUND_PROBES["full"][0].format(t=f"{small} VERSION AS OF 1"))
+        finally:
+            for t in (small, large):
+                _run(raw, f"DROP TABLE IF EXISTS {t}")
+    ids = [r[-1] for r in runs]
+    entries = _history(
+        databricks_engine,
+        "rw",
+        statement_ids=ids,
+        want=lambda es: len(es) == len(ids) and all(e.is_final and e.metrics for e in es),
+    )
+    by_id = {e.query_id: e.metrics for e in entries}
+    rows = [
+        {
+            "name": name,
+            "estimated_bytes": est.bytes,
+            "without_lookups": full,
+            "read_bytes": by_id[qid].read_bytes,
+            "read_files": by_id[qid].read_files_count,
+            "read_files_bytes": by_id[qid].read_files_bytes,
+            "estimate_seconds": seconds,
+            "details": est.details.get("tables"),
+        }
+        for name, est, full, seconds, qid in runs
+    ]
+    path = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "databricks-metadata-probe.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"rows": rows, "details": details}, indent=1, default=str))
+    over = [(r["name"], r["read_bytes"], r["estimated_bytes"]) for r in rows if r["read_bytes"] > r["estimated_bytes"]]
+    assert not over, f"read more than the estimate: {over}"
+    assert not tighter, f"priced higher than expected (name, estimate, without lookups): {tighter}"

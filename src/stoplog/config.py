@@ -105,6 +105,12 @@ class DatabricksConnection(_Strict):
     #: Serve an identity that holds write privileges (MODIFY, CREATE ..., ownership).
     #: Only for a policy that allowlists writes.
     allow_write_grants: bool = False
+    #: Price a partition filter by looking up the sizes of the files it leaves, before the
+    #: query. At most this many seconds; 0 turns it off, and a filtered table is then
+    #: priced at its full size.
+    lookup_timeout_seconds: int = Field(default=5, ge=0, le=60)
+    #: Only for tables at least this big; smaller ones are priced at their full size.
+    lookup_min_bytes: int = Field(default=64 * 1024**2, ge=0)
 
     @model_validator(mode="after")
     def _one_sign_in(self):
@@ -189,6 +195,12 @@ class MySQLConnection(_Strict):
     read_only: bool = True
     usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
     allow_write_grants: bool = False
+    #: Price an index range by measuring it: a capped, index-only COUNT(*) over the same
+    #: range before the query. At most this many seconds each; 0 turns it off, and every
+    #: filtered table is then priced at its full size.
+    lookup_timeout_seconds: float = Field(default=1.0, ge=0, le=30)
+    #: Only for tables at least this big; smaller ones are priced at their full size.
+    lookup_min_bytes: int = Field(default=64 * 1024**2, ge=0)
 
 
 class SQLServerConnection(_Strict):

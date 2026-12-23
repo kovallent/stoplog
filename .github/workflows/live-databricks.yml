@@ -81,7 +81,7 @@ jobs:
         run: python scripts/ci_test_report.py junit.xml --label "live (Databricks)"
       - name: Print the estimate-accuracy report
         if: always()
-        run: cat live-report/databricks-accuracy.json live-report/databricks-findings.json live-report/databricks-pruning-probe.json || true
+        run: cat live-report/databricks-accuracy.json live-report/databricks-findings.json live-report/databricks-pruning-probe.json live-report/databricks-metadata-probe.json || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

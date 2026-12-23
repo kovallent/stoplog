@@ -5,7 +5,10 @@ Docker; Dremio Enterprise and Dremio Cloud are untested.
   estimate and the columns it reads; Stoplog multiplies rows by a width per column type.
   Dremio reports a scan's rows after pushed-down filters, which would under-count what
   the scan reads, so a filtered scan is planned again without its filter (``SELECT
-  <the same columns> FROM <table>``) and counted at full size. Dremio's ``io`` cost is 0
+  <the same columns> FROM <table>``) and counted at full size. When the filter prunes
+  identity partitions of an Iceberg table, the scan is counted at the rows of the
+  partitions it leaves (``pruned_partition_rows``), read from the table's metadata
+  (``table_files``), which touches no data file. Dremio's ``io`` cost is 0
   for Iceberg tables, so it is not used. The tier is ``heuristic``; Dremio does not
   bill per query, so USD is a scan-price proxy.
 - Read-only. Dremio has no read-only session, and Dremio OSS has no access control at
@@ -60,6 +63,16 @@ _TYPE_WIDTH = [
 _NON_DATA_LEAVES = {"Values", "Empty", "IcebergManifestList", "IcebergManifestScan"}
 
 
+#: Column types whose stored width Stoplog can only guess (32 bytes for strings).
+_VARIABLE_WIDTH = re.compile(r"\b(VARCHAR|CHAR|VARBINARY|BINARY|ARRAY|MAP|RecordType|ROW|ANY)\b", re.I)
+#: On every scan: validity bitmaps are rounded up per column and batch, which a table of a
+#: few rows shows (3 rows read 100 bytes against 99 estimated).
+SCAN_MARGIN = 1.01
+SCAN_SLACK_BYTES = 4096
+#: Partitions read from a table's metadata per estimate; a table with more keeps its full size.
+MAX_PARTITIONS = 10_000
+
+
 def _row_width(row_type: str) -> int:
     width = 0
     depth = 0
@@ -103,6 +116,7 @@ def parse_plan(text: str) -> list[dict]:
                     "args": m.group(4) or "",
                     "rows": float(m.group(6)),
                     "width": _row_width(m.group(5)),
+                    "variable": bool(_VARIABLE_WIDTH.search(m.group(5))),
                     "depth": len(m.group(2)),
                 }
             )
@@ -128,6 +142,105 @@ def scans_of(nodes: list[dict]) -> list[dict]:
         if is_leaf and n["op"] not in _NON_DATA_LEAVES:
             raise ValueError(f"unrecognised plan leaf {n['op']} (fail-closed)")
     return out
+
+
+_COMPARE = {
+    "==": lambda a, b: a == b,
+    "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b,
+    ">": lambda a, b: a > b,
+    ">=": lambda a, b: a >= b,
+}
+_REF = r'ref\(name="([^"\\]+)"\)'
+_FILTER_TOKEN = re.compile(
+    rf"\s*(?:(?P<open>\()|(?P<close>\))|(?P<bool>and|or)\b|not_null\({_REF}\)|{_REF}\s*(?P<op>==|<=|>=|<|>)\s*(?P<num>-?\d+)(?![\w.\"]))"
+)
+_PARTITION_VALUE = re.compile(r"(\w+)=([^,={}]*)")
+
+
+def compile_partition_filter(text: str) -> tuple[Callable[[dict[str, int]], bool], set[str]]:
+    """Dremio's ``ManifestList Filter Expression`` (Iceberg's own notation, over
+    partition columns) as a test on a partition's integer values (Iceberg keeps dates and
+    timestamps as integers), and the columns it names. A partition the test rejects
+    cannot match. The grammar has no negation, so a comparison on a column with no
+    integer value counts as true: it can only keep a partition. Raises ValueError on
+    anything outside the grammar."""
+    tokens = []
+    pos = 0
+    text = text.strip()
+    while pos < len(text):
+        m = _FILTER_TOKEN.match(text, pos)
+        if not m:
+            raise ValueError("unrecognised partition filter")
+        tokens.append(m)
+        pos = m.end()
+    names: set[str] = set()
+    i = 0
+
+    def term():
+        nonlocal i
+        if i >= len(tokens):
+            raise ValueError("truncated partition filter")
+        t = tokens[i]
+        i += 1
+        if t["open"]:
+            inner = expr()
+            if i >= len(tokens) or not tokens[i]["close"]:
+                raise ValueError("unbalanced partition filter")
+            i += 1
+            return inner
+        if t["close"] or t["bool"]:
+            raise ValueError("unrecognised partition filter")
+        if t["op"]:
+            name, compare, bound = t.group(5), _COMPARE[t["op"]], int(t["num"])
+            names.add(name)
+            return lambda row: name not in row or compare(row[name], bound)
+        names.add(t.group(4))
+        return lambda row: True
+
+    def expr():
+        nonlocal i
+        left = term()
+        kinds = set()
+        while i < len(tokens) and tokens[i]["bool"]:
+            kind = tokens[i]["bool"]
+            kinds.add(kind)
+            if len(kinds) > 1:  # Dremio parenthesises mixed operators
+                raise ValueError("ambiguous partition filter")
+            i += 1
+            right = term()
+            if kind == "and":
+                left = lambda row, a=left, b=right: a(row) and b(row)  # noqa: E731
+            else:
+                left = lambda row, a=left, b=right: a(row) or b(row)  # noqa: E731
+        return left
+
+    test = expr()
+    if i != len(tokens):
+        raise ValueError("unrecognised partition filter")
+    return test, names
+
+
+def partition_values(text: str) -> dict[str, str]:
+    """``{order_date=20456, region=eu}`` as a dict. Raises ValueError unless it reads one way."""
+    body = text.strip()
+    if not (body.startswith("{") and body.endswith("}")):
+        raise ValueError("unrecognised partition")
+    out: dict[str, str] = {}
+    for part in body[1:-1].split(", "):
+        m = _PARTITION_VALUE.fullmatch(part)
+        if not m or m.group(1) in out:
+            raise ValueError("unrecognised partition")
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def _args_field(args: str, start: str, end: str) -> str | None:
+    """The text between `start` and `end`, if each appears exactly once after it."""
+    if args.count(start) != 1:
+        return None
+    rest = args.split(start, 1)[1]
+    return rest.split(end, 1)[0] if end in rest else None
 
 
 class DremioAdapter(Adapter):
@@ -298,6 +411,64 @@ class DremioAdapter(Adapter):
             self._full_scan_cache.pop(next(iter(self._full_scan_cache)))
         return b
 
+    def pruned_partition_rows(self, nodes: list[dict], scan: dict) -> tuple[int, int] | None:
+        """The rows in the data files `scan` can read, and how many files, once Dremio has pruned an Iceberg
+        table's identity partitions, or None when that cannot be shown.
+
+        Dremio drops a partition predicate from the scan's own filters only when it prunes
+        partitions by it exactly, and prints it on the table's ``IcebergManifestList``
+        node. The table's metadata lists every file's partition and row count (before
+        deletes). Files of delete rows count too."""
+        i = nodes.index(scan)
+        lists = []
+        for n in nodes[i + 1 :]:
+            if n["depth"] <= scan["depth"]:
+                break
+            if n["op"] == "IcebergManifestList":
+                lists.append(n)
+        table = _args_field(scan["args"], "table=[", "]")
+        if not table or not lists:
+            return None
+        texts, snapshots = set(), set()
+        for n in lists:
+            if _args_field(n["args"], "table=[", "]") != table:
+                return None
+            snapshots.add(_args_field(n["args"], "snapshot=[", "]"))
+            texts.add(_args_field(n["args"], "ManifestList Filter Expression =[", "], manifestContent="))
+        if len(texts) != 1 or len(snapshots) != 1 or None in texts | snapshots:
+            return None
+        text = str(texts.pop())
+        # A literal could imitate the plan's punctuation; only integers are read anyway.
+        if not text or "'" in table:
+            return None
+        test, names = compile_partition_filter(text)
+        if any(f"`{n}`" in (_args_field(scan["args"], "filters=[", "], columns=") or "") for n in names):
+            return None  # Dremio still filters rows on it: pruning alone is not exact
+        # Only the current snapshot's files are listed.
+        now = parse_plan(self._explain(f"SELECT 1 FROM {table}"))
+        current = {_args_field(n["args"], "snapshot=[", "]") for n in now if n["op"] == "IcebergManifestList"}
+        if current != snapshots:
+            return None
+        _, rows = self._query(
+            'SELECT "partition", spec_id, SUM(record_count) AS n, COUNT(*) AS nfiles FROM '
+            f"TABLE(table_files('{table}')) GROUP BY \"partition\", spec_id",
+            limit=MAX_PARTITIONS + 1,
+        )
+        if not rows or len(rows) > MAX_PARTITIONS or len({str(r[1]) for r in rows}) != 1:
+            return None  # too many to list, or files written under different partition specs
+        fields: set[tuple[str, ...]] = set()
+        total = files = 0
+        for part, _spec, n, k in rows:
+            values = partition_values(str(part))
+            fields.add(tuple(values))
+            ints = {k: int(v) for k, v in values.items() if re.fullmatch(r"-?\d+", v)}
+            if test(ints):
+                total += int(n)
+                files += int(k)
+        if len(fields) != 1 or not names & set(fields.pop()):
+            return None
+        return total, files
+
     def estimate(self, sql: str) -> CostEstimate:
         try:
             text = self._explain(sql)
@@ -314,10 +485,21 @@ class DremioAdapter(Adapter):
                     b = self._full_scan_bytes(n)
                 else:
                     b = int(n["rows"] * n["width"])
+                kept = None
+                if not n["variable"]:  # a string's real width is unknown: keep the full size
+                    try:
+                        kept = self.pruned_partition_rows(nodes, n)
+                    except Exception:
+                        pass  # no provable bound: the full size stays
+                if kept is not None:
+                    # One more row per file: each batch rounds its validity bitmaps up.
+                    b = min(b, sum(kept) * n["width"])
+                b = math.ceil(b * SCAN_MARGIN) + SCAN_SLACK_BYTES
                 total += b
                 t = re.search(r"table=\[(.+?)\]", n["args"])
                 scans.append(
                     {"node": n["id"], "op": n["op"], "table": t.group(1) if t else None, "rows": n["rows"], "bytes": b}
+                    | ({"partition_rows": kept[0]} if kept is not None else {})
                 )
         except Exception as e:
             return CostEstimate.failed("dremio.explain", f"{type(e).__name__}: {str(e)[:300]}")
@@ -331,7 +513,7 @@ class DremioAdapter(Adapter):
             details={
                 "scans": scans[:50],
                 "usd_per_tib": self.conf.usd_per_tib,
-                "note": "Planner rows x column widths per scan, filtered scans at full size. Dremio does not bill per query; USD is a scan-price proxy.",
+                "note": "Planner rows x column widths per scan, filtered scans at full size, or at the rows of the Iceberg partitions left after pruning. Dremio does not bill per query; USD is a scan-price proxy.",
             },
         )
 

@@ -7,8 +7,13 @@
   ``Statistics(sizeInBytes=...)`` per node. Stoplog sums the leaf relation sizes and
   converts to DBUs with a throughput heuristic, so the tier is ``heuristic``. Spark
   reports ~8 EiB when it has no statistics; that is treated as "no estimate" and
-  blocked when cost rules are on (fail-closed). Run ``ANALYZE TABLE ... COMPUTE
-  STATISTICS`` on large tables to get usable estimates.
+  blocked when cost rules are on (fail-closed). A Delta table is sized from ``DESCRIBE
+  DETAIL`` instead (bytes and number of files), plus what a scan reads again of each
+  file's footer. A partition filter on a table of at least ``lookup_min_bytes`` is
+  measured: a query limited to ``lookup_timeout_seconds`` adds up the sizes of the files
+  in those partitions (``_metadata.file_size``; no column is read), used only when the
+  warehouse's plans show that it prunes no more than the query does. Run ``ANALYZE
+  TABLE ... COMPUTE STATISTICS`` on large tables to get usable estimates.
 - Plan check: Databricks has no read-only session, so before running a query the
   adapter asks the warehouse for its plan (``EXPLAIN``) and refuses anything that is
   not a plain query: a command or write node, a Python UDF (runs code), or a model or
@@ -31,6 +36,8 @@
 from __future__ import annotations
 
 import inspect
+import json
+import math
 import re
 import threading
 from collections.abc import Callable
@@ -38,6 +45,7 @@ from typing import Any
 
 from ..cost import CostEstimate, dbu_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
+from .lookups import constant_conditions
 
 _UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4, "PiB": 1024**5, "EiB": 1024**6}
 _SIZE = re.compile(r"sizeInBytes=([0-9.]+(?:E[+-]?[0-9]+)?)\s*(B|KiB|MiB|GiB|TiB|PiB|EiB)?")
@@ -147,19 +155,111 @@ def parse_explain_cost(plan: str) -> tuple[int | None, list[int]]:
     m = re.search(r"== Optimized Logical Plan ==(.*?)(== Physical Plan ==|$)", plan, re.S)
     if m:
         section = m.group(1)
-    leaves: list[int] = []
-    for line in section.splitlines():
-        if not re.search(r"\b(Relation|FileScan|Scan|LocalRelation|HiveTableRelation)\b", line):
-            continue
-        sm = _SIZE.search(line)
-        if sm:
-            leaves.append(int(float(sm.group(1)) * _UNITS[sm.group(2) or "B"]))
+    leaves = [size for _, size in plan_leaves(plan)]
     if not leaves:
         sizes = [int(float(a) * _UNITS[b or "B"]) for a, b in _SIZE.findall(section)]
         if not sizes:
             return None, []
         leaves = [max(sizes)]
     return sum(leaves), leaves
+
+
+#: Photon reads the last 256 KiB of a file for its footer, then the columns, which can be
+#: the same bytes again (live: a 490,104-byte file read whole counted 750,507). Counted
+#: once per 32 MiB, since a large file is read in several splits.
+FOOTER_BYTES = 256 * 1024
+SPLIT_BYTES = 32 * 1024**2
+FILE_MARGIN = 1.01
+#: A file with deleted rows also reads its deletion vector, with up to 2 MiB of read-ahead
+#: (live: 2,090,924 bytes on top of a 490,126-byte file and its footer).
+VECTOR_BYTES = 2 * 1024**2
+MAX_LOOKUPS = 4
+MAX_LOOKUP_PLANS = 8
+
+_RELATION = re.compile(r"\bRelation ([\w.]+)\[")
+_SCAN_BLOCK = re.compile(r"^\(\d+\) (?:PhotonScan|FileScan|Scan) \w+ (\S+)\s*$")
+_PLAIN_TEXT = re.compile(r"[\w \-:.,/+%@]*")
+
+
+def plan_leaves(plan: str) -> list[tuple[str | None, int]]:
+    """The table (None when it cannot be read) and size of every leaf of EXPLAIN COST's
+    optimized plan."""
+    m = re.search(r"== Optimized Logical Plan ==(.*?)(== Physical Plan ==|$)", plan, re.S)
+    out: list[tuple[str | None, int]] = []
+    for line in (m.group(1) if m else plan).splitlines():
+        if not re.search(r"\b(Relation|FileScan|Scan|LocalRelation|HiveTableRelation)\b", line):
+            continue
+        sm = _SIZE.search(line)
+        if sm:
+            rel = _RELATION.search(line)
+            size = int(float(sm.group(1)) * _UNITS[sm.group(2) or "B"])
+            out.append((rel.group(1).lower() if rel else None, size))
+    return out
+
+
+def scan_bytes(size: int, files: int, vectors: int, footers: int | None = None) -> int:
+    """The most a scan reads of `files` Delta files of `size` bytes in all, of which at
+    most `vectors` have a deletion vector. `footers` is the footer bytes when the size of
+    each file is known; otherwise every file could be as large as the rest allow."""
+    splits = size // SPLIT_BYTES
+    if footers is None:
+        footers = min(size, FOOTER_BYTES * (files + splits))
+    vectors = min(vectors, files)
+    return math.ceil(size * FILE_MARGIN) + footers + (VECTOR_BYTES * (vectors + splits) if vectors else 0)
+
+
+def plain_plan_text(sql: str) -> bool:
+    """Whether every name and string in the query is free of characters that could imitate
+    the plan's own punctuation. Only then are partition filters read from its text."""
+    import sqlglot
+    from sqlglot import exp
+
+    return all(
+        _PLAIN_TEXT.fullmatch(str(n.this))
+        for n in sqlglot.parse_one(sql, read="databricks").walk()
+        if isinstance(n, (exp.Identifier, exp.Literal))
+    )
+
+
+def split_filters(text: str) -> frozenset[str]:
+    """A plan's filter list as a set, without the ``#123`` expression ids. Raises
+    ValueError when Spark shortened it."""
+    if "..." in text or " more fields" in text:
+        raise ValueError("shortened filter list")
+    out, depth, cur = [], 0, ""
+    for ch in text:
+        depth += (ch in "([") - (ch in ")]")
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if depth:
+        raise ValueError("unbalanced filter list")
+    return frozenset(re.sub(r"#\d+L?", "", f).strip() for f in [*out, cur] if f.strip())
+
+
+def formatted_scans(plan: str) -> list[dict[str, Any]]:
+    """Each file scan in EXPLAIN FORMATTED: its table, its partition filters, and any
+    other filter it applies."""
+    scans = []
+    for block in re.split(r"\n\s*\n", plan):
+        lines = block.strip().splitlines()
+        m = _SCAN_BLOCK.match(lines[0]) if lines else None
+        if not m:
+            continue
+        scan: dict[str, Any] = {"table": m.group(1).lower(), "partition": frozenset(), "other": False}
+        for line in lines[1:]:
+            name, _, value = line.partition(": ")
+            value = value.strip()
+            if not name.endswith("Filters") or value in ("", "[]"):
+                continue
+            if name == "PartitionFilters" and value.startswith("[") and value.endswith("]"):
+                scan["partition"] = split_filters(value[1:-1])
+            else:
+                scan["other"] = True
+        scans.append(scan)
+    return scans
 
 
 def plan_problem(plan: str) -> str | None:
@@ -353,6 +453,222 @@ class DatabricksAdapter(Adapter):
                 out.append(f"{lvl}{' ' + obj if obj else ''}: {p}" + ("" if g == user else f" (via {g})"))
         return out
 
+    def _detail(self, table: str) -> dict[str, Any] | None:
+        """Size, file count and partition columns of a Delta table from its transaction
+        log, or None when it is not one or cannot be read."""
+        name = ".".join(f"`{p}`" for p in table.split("."))
+        try:
+            cols, rows = self._query(f"DESCRIBE DETAIL {name}")
+            d = dict(zip(cols, rows[0]))
+            if str(d.get("format")).lower() != "delta":
+                return None
+            size, files = int(d["sizeInBytes"]), int(d["numFiles"])
+            if size < 0 or files < 0:
+                return None
+
+            def value(key: str) -> Any:  # the connector can return arrays and maps as JSON text
+                v = d.get(key)
+                return json.loads(v) if isinstance(v, str) else v
+
+            parts = [str(c).lower() for c in value("partitionColumns") or []]
+            counted = dict(value("statistics") or {}).get("numDeletionVectors")
+            features = value("tableFeatures")
+            # Without a count, any file of a table that supports deletion vectors may have one.
+            possible = features is None or "deletionVectors" in features
+            vectors = int(counted) if counted is not None else files if possible else 0
+        except Exception:
+            return None
+        return {
+            "name": name,
+            "size": size,
+            "files": files,
+            "partitions": parts,
+            "vectors": vectors,
+            "vectors_possible": possible or vectors > 0,
+            "bytes": scan_bytes(size, files, vectors),
+        }
+
+    def _scans(self, sql: str) -> list[dict[str, Any]]:
+        problem = single_query_problem(sql)
+        if problem:
+            raise AdapterError(f"refusing to send to EXPLAIN: {problem}")
+        _, rows = self._query("EXPLAIN FORMATTED " + sql)
+        plan = "\n".join(str(r[0]) for r in rows)
+        if plan_problem(plan):
+            raise AdapterError("the plan is not a plain query")
+        scans = formatted_scans(plan)
+        for scan in scans:
+            # A row filter above the scan could hide files from a lookup.
+            scan["filtered"] = scan["other"] or bool(re.search(r"^\(\d+\) \w*Filter\b", plan, re.M))
+        return scans
+
+    @staticmethod
+    def _lookup_sql(detail: dict[str, Any], conditions: list[Any], version: str = "") -> str:
+        from sqlglot import exp
+
+        source = f"{detail['name']} {version}".strip()
+        if conditions:
+            source += " WHERE " + exp.and_(*conditions).sql(dialect="databricks")
+        return (
+            f"SELECT COUNT(*) AS files, COALESCE(SUM(s), 0) AS bytes, "
+            f"COALESCE(SUM(LEAST(s, {FOOTER_BYTES}) * CEIL(s / {SPLIT_BYTES})), 0) AS footers FROM "
+            f"(SELECT _metadata.file_path AS p, MAX(_metadata.file_size) AS s FROM {source} "
+            f"GROUP BY _metadata.file_path) AS f"
+        )
+
+    def _run_lookup(self, sql: str) -> tuple[int, int, int]:
+        cur = self._conn().cursor()
+        try:
+            cur.execute(f"SET STATEMENT_TIMEOUT = {int(self.conf.lookup_timeout_seconds)}")
+            try:
+                cur.execute(sql)
+                files, size, footers = cur.fetchall()[0]
+            finally:
+                cur.execute("RESET STATEMENT_TIMEOUT")
+        finally:
+            cur.close()
+        return int(files), int(size), math.ceil(footers)
+
+    def _partition_bounds(self, sql: str, tables: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+        """For each table, the scans of it whose partition filters could be measured: the
+        files left and the most the scan reads of them.
+
+        The proof is in the warehouse's own plans. A lookup whose partition filters are
+        all among the scan's keeps every file the scan keeps, and with no other filter in
+        its plan it reports every one of them."""
+        out: dict[str, list[dict[str, Any]]] = {}
+        if not tables or not plain_plan_text(sql):
+            return out
+        plans = lookups = 0
+        proven: dict[tuple[str, tuple[str, ...]], frozenset[str] | None] = {}
+        measured: dict[str, dict[str, Any]] = {}
+
+        def filters_of(detail: dict[str, Any], conditions: list[Any]) -> frozenset[str] | None:
+            nonlocal plans
+            key = (detail["name"], tuple(c.sql() for c in conditions))
+            if key not in proven:
+                if plans >= MAX_LOOKUP_PLANS:
+                    return None
+                plans += 1
+                found = self._scans(self._lookup_sql(detail, conditions))
+                ok = len(found) == 1 and not found[0]["filtered"] and found[0]["partition"]
+                proven[key] = found[0]["partition"] if ok else None
+            return proven[key]
+
+        for scan in self._scans(sql):
+            detail = tables.get(scan["table"])
+            bound = None
+            if detail and scan["partition"]:
+                conditions = constant_conditions(sql, set(detail["partitions"]), "databricks", functions=True)
+
+                def fits(cs, scan=scan, detail=detail):
+                    f = filters_of(detail, cs)
+                    return f is not None and f <= scan["partition"]
+
+                if conditions and not fits(conditions):
+                    conditions = [c for c in conditions if fits([c])]
+                    if len(conditions) > 1 and not fits(conditions):
+                        conditions = []
+                if conditions:
+                    lookup = self._lookup_sql(detail, conditions)
+                    if lookup not in measured and lookups < MAX_LOOKUPS:
+                        lookups += 1
+                        files, size, footers = self._run_lookup(lookup)
+                        measured[lookup] = {
+                            "files": files,
+                            "bytes": scan_bytes(size, files, detail["vectors"], footers),
+                            "lookup": lookup,
+                        }
+                    bound = measured.get(lookup)
+            if detail:
+                if bound is None or bound["bytes"] >= detail["bytes"]:
+                    bound = {"files": detail["files"], "bytes": detail["bytes"]}
+                out.setdefault(scan["table"], []).append(bound)
+        return out
+
+    def _named_tables(self, sql: str) -> dict[str, set[str]]:
+        """Full names of the tables the query itself names, each with the versions it is
+        read at ("" for the current one). A table reached through a view is not in it."""
+        import sqlglot
+        from sqlglot import exp
+
+        tree = sqlglot.parse_one(sql, read="databricks")
+        ctes = {c.alias.lower() for c in tree.find_all(exp.CTE)}
+        out: dict[str, set[str]] = {}
+        for t in tree.find_all(exp.Table):
+            if not isinstance(t.this, exp.Identifier):
+                continue
+            old = t.args.get("version") or t.args.get("when")
+            version = old.sql(dialect="databricks") if old else ""
+            if "@" in t.name:
+                raise AdapterError(f"write {t.name!r} as VERSION AS OF or TIMESTAMP AS OF")
+            if not t.db and t.name.lower() in ctes:
+                continue
+            catalog, db = t.catalog or self.conf.catalog, t.db or self.conf.schema_
+            if catalog and db:
+                out.setdefault(f"{catalog}.{db}.{t.name}".lower(), set()).add(version)
+            elif version:
+                raise AdapterError(f"name the table read {version} in full (catalog.schema.table)")
+        return out
+
+    def _version_bytes(self, detail: dict[str, Any], version: str) -> int:
+        """The most a scan of an older version reads. DESCRIBE DETAIL has only the current
+        version, so the older one's files are always looked up; without that, no estimate."""
+        if self.conf.lookup_timeout_seconds <= 0:
+            raise AdapterError(f"a table read {version} is sized by a lookup, and lookup_timeout_seconds is 0")
+        lookup = self._lookup_sql(detail, [], version)
+        found = self._scans(lookup)
+        if len(found) != 1 or found[0]["filtered"] or found[0]["partition"]:
+            raise AdapterError(f"the files of the table {version} cannot be listed")
+        files, size, footers = self._run_lookup(lookup)
+        return scan_bytes(size, files, files if detail["vectors_possible"] else 0, footers)
+
+    def _size_leaves(self, sql: str, plan: str) -> tuple[list[int], list[dict[str, Any]]]:
+        """The plan's leaf sizes with every Delta table priced by its files."""
+        leaves = plan_leaves(plan)
+        found = {n: d for n in dict.fromkeys(n for n, _ in leaves if n) if (d := self._detail(n))}
+        named = self._named_tables(sql)
+        # A view in the query may read one of the same tables at another version.
+        no_views = set(named) <= {n for n, _ in leaves}
+        current = {n for n, versions in named.items() if versions == {""} and no_views}
+        measured: dict[str, list[dict[str, Any]]] = {}
+        if self.conf.lookup_timeout_seconds > 0:
+            big = {
+                n: d
+                for n, d in found.items()
+                if n in current and d["partitions"] and d["size"] >= self.conf.lookup_min_bytes
+            }
+            try:
+                measured = self._partition_bounds(sql, big)
+            except Exception:
+                measured = {}  # timed out or unclear: the full size stays
+        sizes = [size for n, size in leaves if n not in found]
+        tables = []
+        for n, d in found.items():
+            planned = [size for name, size in leaves if name == n]
+            scans = measured.get(n, [])
+            if n in current:
+                # A scan the physical plan reuses, or does not show, counts at the full size.
+                mine = [s["bytes"] for s in scans] + [d["bytes"]] * max(0, len(planned) - len(scans))
+            else:
+                old = [self._version_bytes(d, v) for v in sorted(named.get(n, set()) - {""})]
+                # Through a view the version is not known: at least the current one and the plan's.
+                sure = bool(old) and no_views
+                least = max([*old, *([] if sure and "" not in named[n] else [d["bytes"]])])
+                mine = [least if sure else max(least, size) for size in planned]
+            sizes += mine
+            entry = {
+                "table": n,
+                "table_bytes": d["size"],
+                "table_files": d["files"],
+                "deletion_vectors": d["vectors"],
+                "scan_bytes": mine,
+            }
+            if looked := [s for s in scans if "lookup" in s]:
+                entry["lookups"] = looked
+            tables.append(entry)
+        return sizes, tables
+
     def estimate(self, sql: str) -> CostEstimate:
         try:
             plan = self._plan(sql, cost=True)
@@ -364,6 +680,15 @@ class DatabricksAdapter(Adapter):
         total, leaves = parse_explain_cost(plan)
         if total is None:
             return CostEstimate.failed("databricks.explain_cost", "EXPLAIN COST returned no size statistics")
+        try:
+            tables: list[dict[str, Any]] = []
+            if plan_leaves(plan):
+                leaves, tables = self._size_leaves(sql, plan)
+        except Exception as e:
+            return CostEstimate.failed(
+                "databricks.explain_cost", f"could not size the tables: {type(e).__name__}: {str(e)[:300]}"
+            )
+        total = sum(leaves)
         if any(b >= UNKNOWN_STATS_BYTES for b in leaves):
             return CostEstimate.failed(
                 "databricks.explain_cost",
@@ -376,7 +701,9 @@ class DatabricksAdapter(Adapter):
             scan_bytes_per_second=self.conf.scan_bytes_per_second,
         )
         details.update(
-            leaf_bytes=leaves, note="Heuristic from EXPLAIN COST sizeInBytes and an assumed scan throughput."
+            leaf_bytes=leaves,
+            tables=tables[:50],
+            note="Bytes of the files each table scan can read; USD assumes a scan throughput.",
         )
         return CostEstimate(
             bytes=total, usd=usd, accuracy="heuristic", source="databricks.explain_cost", details=details

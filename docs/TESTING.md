@@ -105,4 +105,4 @@ They do not prove the adapters work against live accounts. Before calling an ada
 
 - Snowflake: `stoplog doctor` with a read-only role and with `SYSADMIN` (must refuse); `EXPLAIN USING JSON` output shape on a clustered table; that `QUERY_TAG` and the timeout appear in `QUERY_HISTORY`; that a routed query runs on the capped warehouse; calibrate `scan_bytes_per_second_per_credit`.
 - BigQuery: dry-run bytes match `total_bytes_billed` on a few real queries; a query over `maximum_bytes_billed` fails before billing; labels appear in `INFORMATION_SCHEMA.JOBS`.
-- Databricks: done live in the `Live Databricks` workflow (138 of 138 on Free Edition). Not covered live: an admin service principal (refused by `is_member('admins')`, covered by mocks), a table without statistics, and a separate routing warehouse (Free Edition has one warehouse).
+- Databricks: done live in the `Live Databricks` workflow (162 of 162 on Free Edition). Not covered live: an admin service principal (refused by `is_member('admins')`, covered by mocks), a table without statistics, and a separate routing warehouse (Free Edition has one warehouse).
