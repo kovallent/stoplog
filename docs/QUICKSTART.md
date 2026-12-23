@@ -4,12 +4,12 @@ From nothing to an agent querying your warehouse through Stoplog. Needs Python 3
 
 ## Install
 
-Stoplog is in alpha, so PyPI has pre-releases only. Because no final release exists yet, a plain `pip install stoplog` installs the latest one (`0.1.0a3`, 2026-12-23).
+Stoplog is in alpha, so PyPI has pre-releases only. Because no final release exists yet, a plain `pip install stoplog` installs the latest one (`0.1.0a4`, 2026-12-23).
 
 ```bash
 python -m venv .venv && . .venv/bin/activate      # or use pipx
 pip install stoplog
-stoplog --version     # 0.1.0a3
+stoplog --version     # 0.1.0a4
 ```
 
 For a warehouse driver, add its extra:

@@ -4,7 +4,9 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-An internal security review of the guard, policies, budgets and approvals. **Upgrade if you rely on blocked tables or columns, or use ClickHouse:** in 0.1.0a3 and earlier, some queries could read a blocked column or table.
+## [0.1.0a4] - 2026-12-23
+
+Fourth pre-release: fixes from an internal security review of the guard, policies, budgets and approvals. **Upgrade if you rely on blocked tables or columns, or use ClickHouse:** in 0.1.0a3 and earlier, some queries could read a blocked column or table.
 
 **Migrations from 0.1.0a3.** Policy files need no new settings, but some that loaded before are now refused, and some queries that ran are now blocked:
 - A policy or connection file with the same key twice is an error. Before, the last one silently won, so an earlier `tables.block` could be dropped.
@@ -154,7 +156,8 @@ First pre-release, published to reserve the `stoplog` name on PyPI. It is an alp
 - JSON audit record for every request, written before execution.
 - Adapters: DuckDB, Snowflake, BigQuery, Databricks. CLI: `stoplog serve`, `demo`, `bench`, `doctor`, `approvals`.
 
-[Unreleased]: https://github.com/kovallent/stoplog/compare/v0.1.0a3...HEAD
+[Unreleased]: https://github.com/kovallent/stoplog/compare/v0.1.0a4...HEAD
+[0.1.0a4]: https://github.com/kovallent/stoplog/compare/v0.1.0a3...v0.1.0a4
 [0.1.0a3]: https://github.com/kovallent/stoplog/compare/v0.1.0a2...v0.1.0a3
 [0.1.0a2]: https://github.com/kovallent/stoplog/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/kovallent/stoplog/releases/tag/v0.1.0a1
