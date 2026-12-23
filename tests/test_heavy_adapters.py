@@ -179,7 +179,7 @@ def test_dremio_plan_parsing_finds_scans_and_widths():
     assert [n["op"] for n in nodes] == ["Screen", "WriterCommitter", "Writer", "TableFunction", "IcebergManifestList"]
     [scan] = scans_of(nodes)
     assert scan["rows"] == 100000.0 and scan["width"] == 4 + 16 + 1 and "filters=" in scan["args"]  # + validity bits
-    assert _row_width("INTEGER a, DECIMAL(10, 2) b, VARCHAR(65536) c, MAP x") == 4 + 16 + 32 + 16 + 1  # + validity bits
+    assert _row_width("INTEGER a, DECIMAL(10, 2) b, VARCHAR(65536) c, MAP x") == 4 + 16 + 4 + 16 + 1  # text: its offset
     assert _row_width("DATE d") == 8 + 1  # Arrow DateMilli
 
 

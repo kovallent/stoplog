@@ -90,6 +90,20 @@ def test_estimate_accuracy_report(engine):
     assert not under, f"estimate below what {engine.name} read: {under}"
 
 
+def test_dremio_text_is_measured_or_has_no_estimate(dremio_engine):
+    text = "SELECT * FROM lake.stoplog_text"
+    adapter = dremio_engine.make("ro")
+    day = adapter.estimate(text + " WHERE order_date = DATE '2026-01-05'")
+    full = adapter.estimate(text)
+    assert day.ok and full.ok and full.bytes > 50_000_000 and day.bytes < full.bytes / 50
+    for table, why in (("stoplog_deleted", "OPTIMIZE TABLE"), ("stoplog_list", "list, map or struct")):
+        e = adapter.estimate(f"SELECT * FROM lake.{table}")
+        assert not e.ok and why in e.error, e
+    off = dremio_engine.make("ro", lookup_timeout_seconds=0)
+    assert not off.estimate(text).ok and off.estimate("SELECT id FROM lake.stoplog_text").ok
+    assert dremio_engine.make("ro", text_bytes=500).estimate(text).bytes >= full.bytes
+
+
 MYSQL_FAMILY = ["mysql", "mariadb"]
 
 

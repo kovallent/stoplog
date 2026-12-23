@@ -9,12 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from stoplog.adapters.base import AdapterError
 from stoplog.adapters.dremio import (
     SCAN_MARGIN,
     SCAN_SLACK_BYTES,
     DremioAdapter,
     compile_partition_filter,
     partition_values,
+    text_columns,
 )
 from stoplog.adapters.lookups import constant_conditions
 from stoplog.adapters.mysql import STALE_STATS_MARGIN, MySQLAdapter, innodb_pages
@@ -351,14 +353,19 @@ def _node(depth, op, args, rows=1000.0, row="INTEGER id, DATE d"):
     return f"00-0{depth}{' ' * (4 + 2 * depth)}{op}({args}) : rowType = RecordType({row}): rowcount = {rows}, cumulative cost = {{1 rows}}, id = 1"
 
 
-def _dremio_plan(*, filters="", snapshot="1", expr='ref(name="d") == 5', row="INTEGER id, DATE d"):
-    scan = f"{filters}columns=[`id`, `d`], Table Function Type=[DATA_FILE_SCAN], table=[lake.t]"
-    listing = (
-        f"table=[lake.t], snapshot=[{snapshot}], columns=[`splits`], ManifestList Filter Expression =[{expr}], "
-        "manifestContent=[DATA]"
-    )
+def _dremio_plan(
+    *, filters="", snapshot="1", expr='ref(name="d") == 5', row="INTEGER id, DATE d", cols="`id`, `d`", extra=()
+):
+    scan = f"{filters}columns=[{cols}], Table Function Type=[DATA_FILE_SCAN], table=[lake.t]"
+    pruning = f"ManifestList Filter Expression =[{expr}], " if expr else ""
+    listing = f"table=[lake.t], snapshot=[{snapshot}], columns=[`splits`], {pruning}manifestContent=[DATA]"
     return "\n".join(
-        [_node(0, "Screen", ""), _node(1, "TableFunction", scan, row=row), _node(2, "IcebergManifestList", listing)]
+        [
+            _node(0, "Screen", ""),
+            *extra,
+            _node(1, "TableFunction", scan, row=row),
+            _node(2, "IcebergManifestList", listing),
+        ]
     )
 
 
@@ -388,10 +395,139 @@ def test_dremio_pruned_partitions_are_counted_from_metadata():
         (_dremio_plan(), [["{d_month=5}", 0, 10, 2], ["{d_month=6}", 0, 990, 3]], "1"),  # a transform
         (_dremio_plan(), [["{d=5, d=6}", 0, 10, 2]], "1"),
         (_dremio_plan(), [], "1"),
-        (_dremio_plan(row="INTEGER id, VARCHAR(65536) note"), PARTS, "1"),
     ],
 )
 def test_dremio_without_proof_keeps_the_full_size(plan, parts, current):
     e = _dremio(plan, parts, current).estimate("Q")
     assert e.ok and "partition_rows" not in e.details["scans"][0]
     assert e.bytes >= FULL_DREMIO
+
+
+# --- Dremio: text columns ---------------------------------------------------------------
+
+TEXT = dict(row="INTEGER id, DATE d, VARCHAR(65536) note", cols="`id`, `d`, `note`")
+LOOKUP = dict(row="DATE d, VARCHAR(65536) note", cols="`d`, `note`")
+DAY_SQL = "SELECT * FROM lake.t WHERE d = 5"
+
+
+def _dremio_text(query, *, pruned=None, whole=None, sizes=(700, 90_000), **conf):
+    """An adapter whose lookups see the given plans: `pruned` for one with a WHERE,
+    `whole` for one without. `sizes` are the text bytes each then finds."""
+    conf = {"lookup_timeout_seconds": 5, "text_bytes": None, **conf}
+    ad = DremioAdapter(SimpleNamespace(context=None, usd_per_tib=6.25, **conf), transport=lambda *a, **k: {})
+    ad.measured = []
+    pruned = pruned or _dremio_plan(**LOOKUP)
+    whole = whole or _dremio_plan(**LOOKUP, expr="")
+
+    def explain(sql):
+        if "OCTET_LENGTH" in sql:
+            return pruned if " WHERE " in sql else whole
+        return query if sql.startswith("SELECT *") else _dremio_plan(expr="")
+
+    def job(sql, timeout):
+        ad.measured.append((sql, timeout))
+        return sql
+
+    ad._explain = explain
+    ad._query = lambda sql, limit=0: ([], PARTS)
+    ad._job = job
+    ad._results = lambda sql, limit: ([], [[sizes[0] if " WHERE " in sql else sizes[1]]])
+    return ad
+
+
+def _dremio_bytes(rows, text):
+    return math.ceil((rows * (4 + 8 + 4 + 1) + text) * SCAN_MARGIN) + SCAN_SLACK_BYTES
+
+
+def test_dremio_text_is_measured_in_the_partitions_read_and_remembered():
+    ad = _dremio_text(_dremio_plan(**TEXT))
+    for _ in range(2):
+        e = ad.estimate(DAY_SQL)
+        assert e.ok and e.bytes == _dremio_bytes(12, 700), e.error
+    [(sql, timeout)] = ad.measured  # the second estimate used the first one's figure
+    assert timeout == 5 and sql.endswith("FROM lake.t WHERE d = 5") and 'OCTET_LENGTH("note")' in sql
+
+
+@pytest.mark.parametrize(
+    "pruned",
+    [
+        _dremio_plan(**LOOKUP, expr='ref(name="d") == 6'),
+        _dremio_plan(**LOOKUP, expr=""),
+        _dremio_plan(**LOOKUP, snapshot="2"),
+        _dremio_plan(**LOOKUP, filters="filters=[[Filter on `d`: equal(`d`, 5) ]], "),
+        _dremio_plan(**LOOKUP, extra=[_node(1, "Filter", "condition=[=($0, 5)]")]),
+    ],
+)
+def test_dremio_text_lookup_that_may_miss_files_measures_the_whole_table(pruned):
+    e = _dremio_text(_dremio_plan(**TEXT), pruned=pruned).estimate(DAY_SQL)
+    assert e.ok and e.bytes == _dremio_bytes(12, 90_000), e.error
+
+
+def test_dremio_text_of_a_new_table_version_is_measured_again():
+    ad = _dremio_text(_dremio_plan(**TEXT, expr=""))
+    assert ad.estimate("SELECT * FROM lake.t").bytes == _dremio_bytes(1000, 90_000)
+    newer = _dremio_text(
+        _dremio_plan(**TEXT, expr="", snapshot="2"), whole=_dremio_plan(**LOOKUP, expr="", snapshot="2")
+    )
+    newer._text_cache = ad._text_cache
+    assert newer.estimate("SELECT * FROM lake.t").ok and len(newer.measured) == 1
+
+
+@pytest.mark.parametrize(
+    "why,query,conf",
+    [
+        ("lookup_timeout_seconds is 0", _dremio_plan(**TEXT), {"lookup_timeout_seconds": 0}),
+        (
+            "as this query reads it",
+            _dremio_plan(**TEXT),
+            {"whole": _dremio_plan(**LOOKUP, expr="", snapshot="2"), "pruned": "x"},
+        ),
+        ("list, map or struct", _dremio_plan(row="INTEGER id, VARCHAR(65536) ARRAY d"), {}),
+        ("list, map or struct", _dremio_plan(row="INTEGER id, RecordType(VARCHAR(65536) a, INTEGER b) d"), {}),
+        ("cannot match the columns", _dremio_plan(row="INTEGER id, VARCHAR(65536) other"), {}),
+        (
+            "deleted rows",
+            _dremio_plan(
+                row="VARCHAR(65536) note, VARCHAR(65536) D_R_E_M_I_O_D_A_T_A_F_I_L_E_F_I_L_E_P_A_T_H",
+                cols="`note`, `D_R_E_M_I_O_D_A_T_A_F_I_L_E_F_I_L_E_P_A_T_H`",
+            ),
+            {},
+        ),
+    ],
+)
+def test_dremio_text_that_cannot_be_measured_has_no_estimate(why, query, conf):
+    e = _dremio_text(query, **conf).estimate(DAY_SQL)
+    assert not e.ok and why in e.error
+
+
+def test_dremio_text_lookup_timeout_has_no_estimate():
+    ad = _dremio_text(_dremio_plan(**TEXT, expr=""))
+
+    def job(sql, timeout):
+        raise AdapterError("statement timeout after 5s")
+
+    ad._job = job
+    e = ad.estimate("SELECT * FROM lake.t")
+    assert not e.ok and "raise lookup_timeout_seconds or set text_bytes" in e.error
+
+
+def test_dremio_text_bytes_setting_replaces_the_measurement():
+    ad = _dremio_text(_dremio_plan(**TEXT, expr=""), text_bytes=200)
+    e = ad.estimate("SELECT * FROM lake.t")
+    assert e.ok and e.bytes == _dremio_bytes(1000, 200_000) and not ad.measured
+
+
+def test_dremio_counts_the_file_paths_read_with_deleted_rows():
+    path = "D_R_E_M_I_O_D_A_T_A_F_I_L_E_F_I_L_E_P_A_T_H"
+    ad = _dremio_text(_dremio_plan(row=f"DATE d, VARCHAR(65536) {path}", cols=f"`d`, `{path}`", expr=""), sizes=(0, 84))
+    assert (
+        ad.estimate("SELECT * FROM lake.t").bytes
+        == math.ceil((1000 * 13 + 1000 * 100) * SCAN_MARGIN) + SCAN_SLACK_BYTES
+    )
+
+
+def test_dremio_column_names_with_commas_and_spaces():
+    scan = {"id": "1", "args": "(columns=[`a b,c`, `x, y`], table=[t])"}
+    assert text_columns({**scan, "row_type": "VARCHAR(65536) a b,c, DECIMAL(10, 2) x, y"}) == ["a b,c"]
+    with pytest.raises(ValueError, match="fail-closed"):
+        text_columns({**scan, "row_type": "VARCHAR(65536) a b,c, INTEGER z"})

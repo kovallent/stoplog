@@ -8,8 +8,11 @@ Docker; Dremio Enterprise and Dremio Cloud are untested.
   <the same columns> FROM <table>``) and counted at full size. When the filter prunes
   identity partitions of an Iceberg table, the scan is counted at the rows of the
   partitions it leaves (``pruned_partition_rows``), read from the table's metadata
-  (``table_files``), which touches no data file. Dremio's ``io`` cost is 0
-  for Iceberg tables, so it is not used. The tier is ``heuristic``; Dremio does not
+  (``table_files``), which touches no data file. The plan does not say how long text is,
+  and file sizes do not bound it (text compresses), so its length is added up by a query
+  limited to ``lookup_timeout_seconds`` and remembered for that version of the table;
+  when it cannot be measured there is no estimate. Dremio's ``io`` cost is 0 for Iceberg
+  tables, so it is not used. The tier is ``heuristic``; Dremio does not
   bill per query, so USD is a scan-price proxy.
 - Read-only. Dremio has no read-only session, and Dremio OSS has no access control at
   all (``GRANT`` fails: every user can create views and write tables where a source
@@ -45,6 +48,7 @@ from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
+from .lookups import constant_conditions
 
 _NODE = re.compile(r"^(\d\d-\d\d)(\s+)(\w+)(\(.*?)?\s*:\s*rowType = RecordType\((.*)\): rowcount = ([0-9.Ee+-]+)")
 _WRITE_MARKERS = re.compile(
@@ -57,14 +61,19 @@ _TYPE_WIDTH = [
     # Dremio holds DATE as Arrow DateMilli (8 bytes); measured live against sys.jobs_recent.
     (re.compile(r"^(BIGINT|DOUBLE|TIMESTAMP|DATE)"), 8),
     (re.compile(r"^DECIMAL"), 16),
-    (re.compile(r"^(VARCHAR|CHAR|VARBINARY|BINARY)"), 32),
+    # The 4-byte offset only: the text itself is measured (DremioAdapter._text_bytes).
+    (re.compile(r"^(VARCHAR|CHAR|VARBINARY|BINARY)"), 4),
 ]
 #: Leaves that read no table data.
 _NON_DATA_LEAVES = {"Values", "Empty", "IcebergManifestList", "IcebergManifestScan"}
 
 
-#: Column types whose stored width Stoplog can only guess (32 bytes for strings).
-_VARIABLE_WIDTH = re.compile(r"\b(VARCHAR|CHAR|VARBINARY|BINARY|ARRAY|MAP|RecordType|ROW|ANY)\b", re.I)
+_TEXT = re.compile(r"^(VARCHAR|CHAR|VARBINARY|BINARY)(\(\d+\))?$", re.I)
+#: Lists, maps and structs: any number of values per row, which nothing here measures.
+_NESTED = re.compile(r"\b(ARRAY|MAP|RecordType|ROW|ANY)\b", re.I)
+#: The columns Dremio adds to find deleted rows; both hold a data file's path.
+_ROW_PATH = "D_R_E_M_I_O_D_A_T_A_F_I_L_E_F_I_L_E_P_A_T_H"
+_DELETE_PATHS = {_ROW_PATH, "file_path"}
 #: On every scan: validity bitmaps are rounded up per column and batch, which a table of a
 #: few rows shows (3 rows read 100 bytes against 99 estimated).
 SCAN_MARGIN = 1.01
@@ -73,8 +82,8 @@ SCAN_SLACK_BYTES = 4096
 MAX_PARTITIONS = 10_000
 
 
-def _row_width(row_type: str) -> int:
-    width = 0
+def _fields(row_type: str) -> list[str]:
+    """``INTEGER id, VARCHAR(65536) note`` as a list."""
     depth = 0
     field = ""
     fields = []
@@ -90,6 +99,37 @@ def _row_width(row_type: str) -> int:
             field += ch
     if field.strip():
         fields.append(field.strip())
+    return fields
+
+
+def text_columns(scan: dict) -> list[str]:
+    """Names of the text and binary columns a scan reads. Raises ValueError when a column
+    has no measurable width, or the plan's column list cannot be matched to its types."""
+    if not any(_TEXT.match(f.split(" ", 1)[0]) or _NESTED.search(f) for f in _fields(scan["row_type"])):
+        return []
+    m = re.search(r"\bcolumns=\[(`.*?`)\](?:,|\))", scan["args"])
+    names = m.group(1)[1:-1].split("`, `") if m else []
+    out = []
+    rest = scan["row_type"] + ", "
+    for name in names:  # names can hold commas and spaces; types come first and hold no name
+        kind, found, rest = rest.partition(f" {name}, ")
+        if not found or "`" in name:
+            break
+        if _NESTED.search(kind):
+            raise ValueError(f"column {name} is a list, map or struct, whose size cannot be measured (fail-closed)")
+        if _TEXT.match(kind):
+            out.append(name)
+        elif not re.fullmatch(r"\w+(\([\d, ]+\))?", kind):
+            break
+    else:
+        if names and not rest:
+            return out
+    raise ValueError(f"cannot match the columns of scan {scan['id']} to their types (fail-closed)")
+
+
+def _row_width(row_type: str) -> int:
+    width = 0
+    fields = _fields(row_type)
     for f in fields:
         t = f.upper()
         for pat, w in _TYPE_WIDTH:
@@ -116,7 +156,7 @@ def parse_plan(text: str) -> list[dict]:
                     "args": m.group(4) or "",
                     "rows": float(m.group(6)),
                     "width": _row_width(m.group(5)),
-                    "variable": bool(_VARIABLE_WIDTH.search(m.group(5))),
+                    "row_type": m.group(5),
                     "depth": len(m.group(2)),
                 }
             )
@@ -243,6 +283,39 @@ def _args_field(args: str, start: str, end: str) -> str | None:
     return rest.split(end, 1)[0] if end in rest else None
 
 
+def manifest_of(nodes: list[dict], scan: dict) -> dict[str, Any] | None:
+    """Which version of its table `scan` reads, the partition filter Dremio prunes it
+    with ("" for none) and whether it reads delete files, from the ``IcebergManifestList``
+    nodes below it. None when it has none, or they do not agree on one table and version."""
+    i = nodes.index(scan)
+    lists = []
+    for n in nodes[i + 1 :]:
+        if n["depth"] <= scan["depth"]:
+            break
+        if n["op"] == "IcebergManifestList":
+            lists.append(n["args"])
+    table = _args_field(scan["args"], "table=[", "]")
+    if not table or "'" in table or any(_args_field(a, "table=[", "]") != table for a in lists):
+        return None
+    marker = "ManifestList Filter Expression =["
+    filters = {_args_field(a, marker, "], manifestContent=") if marker in a else "" for a in lists}
+    snapshots = {_args_field(a, "snapshot=[", "]") for a in lists}
+    if len(filters) != 1 or len(snapshots) != 1 or None in filters | snapshots:
+        return None
+    return {
+        "table": table,
+        "snapshot": snapshots.pop(),
+        "filter": filters.pop(),
+        "old": any("version=[" in a for a in lists),
+        "deletes": any("manifestContent=[DATA]" not in a for a in lists) or f"`{_ROW_PATH}`" in scan["args"],
+    }
+
+
+def _source(manifest: dict[str, Any]) -> str:
+    """The table in SQL, at the version a scan reads."""
+    return manifest["table"] + (f" AT SNAPSHOT '{manifest['snapshot']}'" if manifest["old"] else "")
+
+
 class DremioAdapter(Adapter):
     dialect = "dremio"
     name = "dremio"
@@ -255,6 +328,8 @@ class DremioAdapter(Adapter):
         self._token: str | None = None
         self._is_admin: bool | None = None
         self._full_scan_cache: dict[str, tuple[float, int]] = {}
+        #: Bytes of one text column in one version of a table, under one partition filter.
+        self._text_cache: dict[tuple[str, str, str, str], int] = {}
         self.default_catalog = ""
         self.default_db = ".".join(conf.context or [])
 
@@ -388,15 +463,15 @@ class DremioAdapter(Adapter):
         return warnings
 
     # ------------------------------------------------------------------
-    def _full_scan_bytes(self, node: dict) -> int:
+    def _full_scan_bytes(self, node: dict, found: dict[str, Any] | None = None) -> int:
         table = re.search(r"table=\[(.+?)\](?:,|\))", node["args"])
         cols = re.search(r"columns=\[(.*?)\]", node["args"])
         if not table or not cols:
             raise ValueError(f"cannot size filtered scan {node['id']} (fail-closed)")
-        col_list = ", ".join(
-            '"' + c.strip().strip("`").replace('"', '""') + '"' for c in cols.group(1).split(",") if c.strip()
-        )
-        sql = f"SELECT {col_list or '1'} FROM {table.group(1)}"
+        # Dremio adds its own columns to find deleted rows, here and when it plans this again.
+        names = [c for c in re.findall(r"`([^`]*)`", cols.group(1)) if not c.startswith("D_R_E_M_I_O_")]
+        col_list = ", ".join('"' + c.replace('"', '""') + '"' for c in names)
+        sql = f"SELECT {col_list or '1'} FROM {_source(found) if found else table.group(1)}"
         now = time.monotonic()
         hit = self._full_scan_cache.get(sql)
         if hit and now - hit[0] < 60:
@@ -419,35 +494,17 @@ class DremioAdapter(Adapter):
         partitions by it exactly, and prints it on the table's ``IcebergManifestList``
         node. The table's metadata lists every file's partition and row count (before
         deletes). Files of delete rows count too."""
-        i = nodes.index(scan)
-        lists = []
-        for n in nodes[i + 1 :]:
-            if n["depth"] <= scan["depth"]:
-                break
-            if n["op"] == "IcebergManifestList":
-                lists.append(n)
-        table = _args_field(scan["args"], "table=[", "]")
-        if not table or not lists:
+        found = manifest_of(nodes, scan)
+        if not found or not found["filter"]:
             return None
-        texts, snapshots = set(), set()
-        for n in lists:
-            if _args_field(n["args"], "table=[", "]") != table:
-                return None
-            snapshots.add(_args_field(n["args"], "snapshot=[", "]"))
-            texts.add(_args_field(n["args"], "ManifestList Filter Expression =[", "], manifestContent="))
-        if len(texts) != 1 or len(snapshots) != 1 or None in texts | snapshots:
-            return None
-        text = str(texts.pop())
-        # A literal could imitate the plan's punctuation; only integers are read anyway.
-        if not text or "'" in table:
-            return None
+        table, text = found["table"], found["filter"]
         test, names = compile_partition_filter(text)
         if any(f"`{n}`" in (_args_field(scan["args"], "filters=[", "], columns=") or "") for n in names):
             return None  # Dremio still filters rows on it: pruning alone is not exact
         # Only the current snapshot's files are listed.
         now = parse_plan(self._explain(f"SELECT 1 FROM {table}"))
         current = {_args_field(n["args"], "snapshot=[", "]") for n in now if n["op"] == "IcebergManifestList"}
-        if current != snapshots:
+        if current != {found["snapshot"]}:
             return None
         _, rows = self._query(
             'SELECT "partition", spec_id, SUM(record_count) AS n, COUNT(*) AS nfiles FROM '
@@ -469,6 +526,91 @@ class DremioAdapter(Adapter):
             return None
         return total, files
 
+    def _measure(self, sql: str) -> list[Any]:
+        try:
+            return self._results(self._job(sql, self.conf.lookup_timeout_seconds), 1)[1][0]
+        except AdapterError as e:
+            raise ValueError(
+                f"text columns could not be measured ({str(e)[:160]}); raise lookup_timeout_seconds or set text_bytes"
+            ) from e
+
+    def _delete_path_bytes(self, table: str) -> int:
+        """The longest path of a table's data files. Dremio reads it with every row of a
+        table that has delete files."""
+        row = self._measure(f"SELECT MAX(OCTET_LENGTH(file_path)) AS n FROM TABLE(table_files('{table}'))")
+        return int(row[0]) + 16  # a scheme such as file:// may be added
+
+    def _text_bytes(self, sql: str, nodes: list[dict], scan: dict, rows: int) -> int:
+        """The bytes of text and binary values `scan` reads, besides their offsets."""
+        columns = text_columns(scan)
+        if not columns:
+            return 0
+        if self.conf.text_bytes is not None:
+            return rows * len(columns) * self.conf.text_bytes
+        if self.conf.lookup_timeout_seconds <= 0:
+            raise ValueError("text columns are measured by a lookup, and lookup_timeout_seconds is 0; set text_bytes")
+        found = manifest_of(nodes, scan)
+        table = found["table"] if found else _args_field(scan["args"], "table=[", "]")
+        if not table or "'" in table:
+            raise ValueError(f"cannot measure the text scan {scan['id']} reads (fail-closed)")
+        total = 0
+        if found and found["deletes"]:
+            if found["old"]:
+                raise ValueError(f"an older version of {table} with deleted rows cannot be measured (fail-closed)")
+            paths = [c for c in columns if c in _DELETE_PATHS]
+            columns = [c for c in columns if c not in _DELETE_PATHS]
+            if columns:
+                # Deleted rows are still read, and no query can see how long their text is.
+                raise ValueError(
+                    f"{table} has deleted rows still in its files, so its text cannot be measured; run OPTIMIZE TABLE"
+                )
+            total += rows * len(paths) * self._delete_path_bytes(table)
+            return total
+        key = (table, found["snapshot"], found["filter"]) if found else None
+        missing = [c for c in columns if key is None or (*key, c) not in self._text_cache]
+        if missing:
+            sizes = self._measure_text(sql, table, found, missing)
+            if key is None:
+                return total + sum(sizes)
+            for c, size in zip(missing, sizes):
+                self._text_cache[(*key, c)] = size
+        assert key is not None
+        total += sum(self._text_cache[(*key, c)] for c in columns)
+        while len(self._text_cache) > 4096:
+            self._text_cache.pop(next(iter(self._text_cache)))
+        return total
+
+    def _measure_text(self, sql: str, table: str, found: dict[str, Any] | None, columns: list[str]) -> list[int]:
+        """The total length of each column, over the partitions the query reads when the
+        lookup's own plan prunes with the same filter, else over the whole table."""
+        quoted = ['"' + c.replace('"', '""') + '"' for c in columns]
+        sums = ", ".join(f"COALESCE(SUM(CAST(OCTET_LENGTH({c}) AS BIGINT)), 0) AS s{i}" for i, c in enumerate(quoted))
+        lookup = f"SELECT {sums} FROM {_source(found) if found else table}"
+
+        def same_files(candidate: str, partition: str) -> bool:
+            nodes = parse_plan(self._explain(candidate))
+            scans = scans_of(nodes)
+            if len(scans) != 1 or "filters=" in scans[0]["args"] or any("Filter" in n["op"] for n in nodes):
+                return False  # rows filtered out after they are read
+            other = manifest_of(nodes, scans[0])
+            return other == {**found, "filter": partition} if found else True
+
+        if found and found["filter"]:
+            try:
+                from sqlglot import exp
+
+                names = {n.lower() for n in compile_partition_filter(found["filter"])[1]}
+                conditions = constant_conditions(sql, names, "dremio")
+                if conditions:
+                    pruned = f"{lookup} WHERE {exp.and_(*conditions).sql(dialect='dremio')}"
+                    if same_files(pruned, found["filter"]):
+                        return [int(v) for v in self._measure(pruned)]
+            except Exception:
+                pass  # the whole table is measured instead
+        if not same_files(lookup, ""):
+            raise ValueError(f"cannot measure the text of {table} as this query reads it (fail-closed)")
+        return [int(v) for v in self._measure(lookup)]
+
     def estimate(self, sql: str) -> CostEstimate:
         try:
             text = self._explain(sql)
@@ -482,24 +624,25 @@ class DremioAdapter(Adapter):
             scans = []
             for n in scans_of(nodes):
                 if "filters=" in n["args"]:
-                    b = self._full_scan_bytes(n)
+                    b = self._full_scan_bytes(n, manifest_of(nodes, n))
                 else:
                     b = int(n["rows"] * n["width"])
                 kept = None
-                if not n["variable"]:  # a string's real width is unknown: keep the full size
-                    try:
-                        kept = self.pruned_partition_rows(nodes, n)
-                    except Exception:
-                        pass  # no provable bound: the full size stays
+                try:
+                    kept = self.pruned_partition_rows(nodes, n)
+                except Exception:
+                    pass  # no provable bound: the full size stays
                 if kept is not None:
                     # One more row per file: each batch rounds its validity bitmaps up.
                     b = min(b, sum(kept) * n["width"])
-                b = math.ceil(b * SCAN_MARGIN) + SCAN_SLACK_BYTES
+                text_size = self._text_bytes(sql, nodes, n, math.ceil(b / n["width"]))
+                b = math.ceil((b + text_size) * SCAN_MARGIN) + SCAN_SLACK_BYTES
                 total += b
                 t = re.search(r"table=\[(.+?)\]", n["args"])
                 scans.append(
                     {"node": n["id"], "op": n["op"], "table": t.group(1) if t else None, "rows": n["rows"], "bytes": b}
                     | ({"partition_rows": kept[0]} if kept is not None else {})
+                    | ({"text_bytes": text_size} if text_size else {})
                 )
         except Exception as e:
             return CostEstimate.failed("dremio.explain", f"{type(e).__name__}: {str(e)[:300]}")
@@ -513,7 +656,7 @@ class DremioAdapter(Adapter):
             details={
                 "scans": scans[:50],
                 "usd_per_tib": self.conf.usd_per_tib,
-                "note": "Planner rows x column widths per scan, filtered scans at full size, or at the rows of the Iceberg partitions left after pruning. Dremio does not bill per query; USD is a scan-price proxy.",
+                "note": "Planner rows x column widths per scan plus the measured length of text, filtered scans at full size, or at the rows of the Iceberg partitions left after pruning. Dremio does not bill per query; USD is a scan-price proxy.",
             },
         )
 

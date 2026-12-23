@@ -27,6 +27,7 @@ connection:
   context: [lake, sales]              # default path for unqualified table names
   allow_admin: true                   # required on Dremio OSS (every user is an admin)
   # allow_write_grants: true          # instead, on an edition with access control and a SELECT-only user
+  # lookup_timeout_seconds: 5         # limit for measuring text columns before a query; 0 = off
   usd_per_tib: 6.25                   # scan-price proxy; or use byte caps
 ```
 
@@ -44,10 +45,10 @@ Then run `stoplog doctor --policy policies.yaml`.
 
 ## 4. Cost estimates and accuracy
 
-- **Source:** `EXPLAIN PLAN FOR` gives each scan's rows and columns; bytes = rows × a width per column type as Dremio holds it in Arrow (4 for `INTEGER`, 8 for `BIGINT`, `DOUBLE`, `TIMESTAMP` and `DATE`, 16 for `DECIMAL`, 32 for strings and binaries) plus validity bits.
-- **Whole-table estimates, except pruned Iceberg partitions.** A scan's rows are reported after pushed-down filters, which would under-count what it reads, so a filtered scan is counted at full size. When the filter prunes identity partitions of an Iceberg table on integer or date columns, the scan is counted at the rows of the partitions left, read from the table's metadata. Scans that read a string column keep the full size.
-- **Strings are counted at 32 bytes,** so tables with long text can read more than the estimate (11x on 500-byte strings).
-- **Measured live** (18 probes against Dremio's job bytes): no estimate is below what Dremio read; the closest ratio is 1.03. One day of a partitioned table: 1.09.
+- **Source:** `EXPLAIN PLAN FOR` gives each scan's rows and columns; bytes = rows × a width per column type as Dremio holds it in Arrow (4 for `INTEGER`, 8 for `BIGINT`, `DOUBLE`, `TIMESTAMP` and `DATE`, 16 for `DECIMAL`, and the measured length plus a 4-byte offset for text and binary columns) plus validity bits.
+- **Whole-table estimates, except pruned Iceberg partitions.** A scan's rows are reported after pushed-down filters, which would under-count what it reads, so a filtered scan is counted at full size. When the filter prunes identity partitions of an Iceberg table on integer or date columns, the scan is counted at the rows of the partitions left, read from the table's metadata.
+- **Text columns are measured before the query.** Stoplog adds up their length in the partitions the query reads, and remembers it until the table changes. This lookup reads the text columns, for at most `lookup_timeout_seconds` (default 5). If it runs out of time, there is no estimate and cost rules block the query: filter on a partition column, raise the limit, or set `text_bytes` to a size per value that your text never exceeds on average. Tables with deleted rows still in their files need `OPTIMIZE TABLE`; list, map and struct columns cannot be measured.
+- **Measured live** (26 probes against Dremio's job bytes): no estimate is below what Dremio read; the closest ratio is 1.01. One day of a partitioned table: 1.09, or 1.02 with 500-byte text.
 - An unknown leaf node fails the estimate. Dremio's `io` cost is 0 for Iceberg tables, so it is not used.
 - **Tier:** `heuristic`. Dremio does not bill per query, so USD is a scan-price proxy.
 
