@@ -30,7 +30,7 @@ REVOKE CREATE TABLE, CREATE VOLUME, CREATE MODEL, CREATE FUNCTION, CREATE MATERI
 
 Replace `account users` with the grantee the first query shows, and `workspace` with your workspace catalog. The live setup script revokes these from every grantee but the admin running it.
 
-6. **Statistics.** Run `ANALYZE TABLE ... COMPUTE STATISTICS` on the tables the agent reads. Without statistics, `EXPLAIN COST` reports about 8 EiB, and Stoplog treats that as no estimate (blocked while cost rules are on).
+6. **Statistics.** Delta tables are sized by their files and need none. For other tables, run `ANALYZE TABLE ... COMPUTE STATISTICS`: without statistics, `EXPLAIN COST` reports about 8 EiB, and Stoplog treats that as no estimate (blocked while cost rules are on).
 
 ## 2. Connect Stoplog
 
