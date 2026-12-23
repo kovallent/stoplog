@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.live.conftest import ACCURACY
+from tests.live.conftest import ACCURACY, ENGINES
 
 
 def _plan_text(name: str, adapter, sql: str) -> str | None:
@@ -88,6 +88,23 @@ def test_estimate_accuracy_report(engine):
         (r["name"], r["estimated_bytes"], r["actual"]["bytes"]) for r in rows if r.get("estimate_over_actual", 1) < 1
     ]
     assert not under, f"estimate below what {engine.name} read: {under}"
+
+
+def test_dremio_text_is_measured_or_has_no_estimate(request):
+    if "dremio" not in ENGINES:
+        pytest.skip("dremio not selected")
+    engine = request.getfixturevalue("dremio_engine")
+    text = "SELECT * FROM lake.stoplog_text"
+    adapter = engine.make("ro")
+    day = adapter.estimate(text + " WHERE order_date = DATE '2026-01-05'")
+    full = adapter.estimate(text)
+    assert day.ok and full.ok and full.bytes > 50_000_000 and day.bytes < full.bytes / 50
+    for table, why in (("stoplog_deleted", "OPTIMIZE TABLE"), ("stoplog_list", "list, map or struct")):
+        e = adapter.estimate(f"SELECT * FROM lake.{table}")
+        assert not e.ok and why in e.error, e
+    off = engine.make("ro", lookup_timeout_seconds=0)
+    assert not off.estimate(text).ok and off.estimate("SELECT id FROM lake.stoplog_text").ok
+    assert engine.make("ro", text_bytes=500).estimate(text).bytes >= full.bytes
 
 
 MYSQL_FAMILY = ["mysql", "mariadb"]

@@ -1323,6 +1323,32 @@ def dremio_engine() -> Engine:
     ):
         run_admin(f"DROP TABLE IF EXISTS lake.{t}")
         run_admin(f"CREATE TABLE lake.{t} {layout} AS SELECT * FROM $scratch.orders {where}")
+    # Text: long, repeated (its files are 100x smaller than what is read), and mixed with
+    # NULLs and a few very long values.
+    for t, note in (
+        ("stoplog_text", "LPAD(CAST(id AS VARCHAR), 500, 'abcdefghij')"),
+        ("stoplog_same", "REPEAT('x', 500)"),
+        (
+            "stoplog_mixed",
+            "CASE WHEN MOD(id, 3) = 0 THEN NULL WHEN MOD(id, 1000) = 1 THEN REPEAT('\u00e9', 10000) ELSE 'ab' END",
+        ),
+    ):
+        run_admin(f"DROP TABLE IF EXISTS lake.{t}")
+        run_admin(
+            f"CREATE TABLE lake.{t} PARTITION BY (order_date) AS SELECT id, order_date, {note} AS note "
+            "FROM $scratch.orders WHERE id <= 100000"
+        )
+    run_admin("DROP TABLE IF EXISTS lake.stoplog_deleted")
+    run_admin("CREATE TABLE lake.stoplog_deleted AS SELECT id, note FROM lake.stoplog_text WHERE id <= 20000")
+    run_admin(
+        "ALTER TABLE lake.stoplog_deleted SET TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')"
+    )
+    run_admin("DELETE FROM lake.stoplog_deleted WHERE MOD(id, 2) = 0")
+    run_admin("DROP TABLE IF EXISTS lake.stoplog_list")
+    run_admin(
+        "CREATE TABLE lake.stoplog_list AS SELECT customer_id, ARRAY_AGG(id) AS ids FROM $scratch.orders "
+        "WHERE id <= 5000 GROUP BY customer_id"
+    )
     run_admin("ALTER TABLE lake.stoplog_evolved ADD PARTITION FIELD order_date")
     run_admin("INSERT INTO lake.stoplog_evolved SELECT * FROM $scratch.orders WHERE id BETWEEN 1001 AND 3000")
 
@@ -1374,6 +1400,15 @@ def dremio_engine() -> Engine:
             "iceberg-two-columns": f"SELECT * FROM lake.stoplog_two WHERE {day} AND customer_id = 4",
             "iceberg-month-transform": f"SELECT * FROM lake.stoplog_month WHERE {day}",
             "iceberg-evolved": f"SELECT * FROM lake.stoplog_evolved WHERE {day}",
+            "text-full": "SELECT MAX(CONCAT(note, 'x')) FROM lake.stoplog_text",
+            "text-day": f"SELECT MAX(CONCAT(note, 'x')) FROM lake.stoplog_text WHERE {day}",
+            "text-day-range-like": "SELECT id FROM lake.stoplog_text WHERE note LIKE 'zz%' AND order_date BETWEEN DATE '2026-01-05' AND DATE '2026-01-07'",
+            "text-repeated": "SELECT MAX(CONCAT(note, 'x')) FROM lake.stoplog_same",
+            "text-mixed": "SELECT * FROM lake.stoplog_mixed WHERE note LIKE 'zz%'",
+            "text-two-days": "SELECT MAX(CONCAT(a.note, b.note)) FROM lake.stoplog_text a JOIN lake.stoplog_text b ON a.id = b.id + 100 "
+            "WHERE a.order_date = DATE '2026-01-05' AND b.order_date = DATE '2026-01-04'",
+            "text-scratch": "SELECT MAX(CONCAT(email, name)) FROM $scratch.customers",
+            "deleted-rows": "SELECT SUM(id + 0) FROM lake.stoplog_deleted",
         }
     )
     ACCURACY["dremio"] = (measure, probes)

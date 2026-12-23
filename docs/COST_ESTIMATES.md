@@ -1,6 +1,6 @@
 # Cost estimates
 
-Stoplog estimates cost before execution with the warehouse's own planner, then applies deterministic formulas. The query itself never runs to produce an estimate. On MySQL, MariaDB and Databricks, Stoplog may run a small, time-limited lookup first to see how much of a large table the query's filter leaves (an index range, or the files of some partitions; see below). `lookup_timeout_seconds: 0` turns it off.
+Stoplog estimates cost before execution with the warehouse's own planner, then applies deterministic formulas. The query itself never runs to produce an estimate. On MySQL, MariaDB and Databricks, Stoplog may run a small, time-limited lookup first to see how much of a large table the query's filter leaves (an index range, or the files of some partitions; see below). On Dremio, a time-limited lookup adds up the length of the text columns a query reads. `lookup_timeout_seconds: 0` turns it off.
 
 | Tier | Meaning |
 |---|---|
@@ -96,12 +96,14 @@ The live suite (`tests/live/test_estimate_accuracy.py`) runs seven query shapes 
 - Run-time: `query_timeout` and `sql_select_limit` (row cap + 1), both enforced by the server.
 
 ### Dremio
-- `EXPLAIN PLAN FOR` gives each scan's rows and row type; bytes = rows × a width per column type, as Dremio holds it in Arrow (4 for INTEGER, 8 for BIGINT/DOUBLE/TIMESTAMP/DATE, 16 for DECIMAL, 32 for strings and binaries) plus the validity bits. Dremio's `io` cost is 0 for Iceberg tables, so it is not used.
+- `EXPLAIN PLAN FOR` gives each scan's rows and row type; bytes = rows × a width per column type, as Dremio holds it in Arrow (4 for INTEGER, 8 for BIGINT/DOUBLE/TIMESTAMP/DATE, 16 for DECIMAL, and for text and binary columns a 4-byte offset plus the text itself, below) plus the validity bits. Dremio's `io` cost is 0 for Iceberg tables, so it is not used.
 - A scan's rows are reported after pushed-down filters, which would under-count what it reads, so a filtered scan is planned again without the filter and counted at full size. An unknown leaf node fails the estimate.
-- **Partitioned Iceberg tables:** when Dremio prunes identity partitions on integer or date columns, its plan prints the partition filter. Stoplog applies that filter to the partition values in the table's metadata (`table_files`, no data file is read) and counts the rows of the partitions left. The full size stays for transforms such as `MONTH(d)`, string partition columns, tables whose partitioning changed, older snapshots, any filter outside the simple grammar, and scans that read a string column (below).
+- **Partitioned Iceberg tables:** when Dremio prunes identity partitions on integer or date columns, its plan prints the partition filter. Stoplog applies that filter to the partition values in the table's metadata (`table_files`, no data file is read) and counts the rows of the partitions left. The full size stays for transforms such as `MONTH(d)`, string partition columns, tables whose partitioning changed, older snapshots, and any filter outside the simple grammar.
 - Every scan adds 1% + 4 KiB, because validity bitmaps round up per column and batch.
-- Measured live (Dremio OSS 26, 18 probes): none below the job's bytes. One day of a partitioned table is estimated at 1.09x what it read (71 KB; it was 6.6 MB).
-- **Known gap:** a string is counted at 32 bytes, because Dremio's plan reports no real width. A table of 500-byte strings read 11x its estimate. Use a byte cap with room for that on tables with long text.
+- Measured live (Dremio OSS 26, 26 probes): none below the job's bytes. One day of a partitioned table is estimated at 1.09x what it read (71 KB; it was 6.6 MB). 500-byte text is estimated at 1.01x to 1.02x; it used to read 15x its estimate.
+- **Text and binary columns are measured.** Dremio's plan does not say how long text is, and file sizes do not bound it: text compresses, and one 9 KB file held 1 MB. So Stoplog first runs `SUM(OCTET_LENGTH(column))`, over the partitions the query reads when the lookup's own plan prunes with the same filter on the same snapshot, else over the whole table. The figure is remembered for that snapshot. **The lookup reads the text columns themselves**, for at most `lookup_timeout_seconds` (default 5), then it is cancelled.
+- **When text cannot be measured there is no estimate** (blocked while cost rules are on): the lookup ran out of time or is off (`lookup_timeout_seconds: 0`), the table still holds deleted rows in its files (run `OPTIMIZE TABLE`), or the column is a list, map or struct. `text_bytes` counts every text value at a fixed size instead of measuring; too low a figure makes estimates too low.
+- Tables with delete files are read together with the path of each row's file, which is counted.
 - Run-time: the job is cancelled on the server when the timeout passes. Dremio OSS has no per-query time limit of its own.
 
 ## DuckDB (demo)

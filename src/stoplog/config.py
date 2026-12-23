@@ -289,6 +289,14 @@ class DremioConnection(_Strict):
     #: Refuse any query Dremio cannot EXPLAIN or whose plan writes a table.
     read_only: bool = True
     usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
+    #: Text and binary columns are measured before a query, with a query that adds up
+    #: their lengths for at most this many seconds, once per version of the table. When it
+    #: runs out, or at 0 (off), a query that reads text has no estimate, unless text_bytes
+    #: is set.
+    lookup_timeout_seconds: int = Field(default=5, ge=0, le=60)
+    #: Count every text and binary value at this many bytes instead of measuring. Too low
+    #: a figure makes estimates too low.
+    text_bytes: int | None = Field(default=None, ge=1)
     #: Dremio OSS makes every user an administrator; serving one needs this set.
     allow_admin: bool = False
     #: Stoplog cannot read a non-admin user's privileges, so such a user needs this set.

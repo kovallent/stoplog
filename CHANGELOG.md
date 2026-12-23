@@ -5,6 +5,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 ## [Unreleased]
 
 ### Added
+- Dremio: `lookup_timeout_seconds` (default 5) limits the lookup that measures text columns, and `text_bytes` counts text at a fixed size instead.
 - MySQL and MariaDB: constant index ranges on large tables are measured before pricing, with an index-only count limited to `lookup_timeout_seconds` (default 1; 0 turns it off) on tables of at least `lookup_min_bytes` (default 64 MiB). Anything that cannot be shown to be the query's own range keeps the full-table price.
 - Databricks: a partition filter on a table of at least `lookup_min_bytes` (default 64 MiB) is priced at the files it leaves, measured by a lookup limited to `lookup_timeout_seconds` (default 5; 0 turns it off). Without proof from the warehouse's plans, the whole-table price stays.
 - Live Trino tests on storage-backed Iceberg and Hive catalogs, so Trino estimates are checked against `physicalInputBytes`.
@@ -15,6 +16,8 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - StarRocks estimates size each scan at the rows of exactly the tablets the plan lists, counted live on the backends (`information_schema.be_tablets`, replicas at their partition's visible version), instead of the whole table or the largest partitions. Pruned partitions and point lookups are now estimated at the tablets they read: on the live probe table, a point lookup on a partitioned table dropped from 4.8 MB (whole table) to 1.2 MB, and a one-day filter to 0.5 MB on a server whose `SHOW TABLET` counts had not been refreshed (before, it fell back to 4.8 MB).
 
 ### Fixed
+- Dremio estimates counted text at 32 bytes a value, so long text read far more than its estimate (15x on 500-byte text). Text and binary columns are now measured before the query. **A Dremio query has no estimate, and is blocked while cost rules are on, when its text cannot be measured in time, when it reads list, map or struct columns, or when it reads text from a table with deleted rows still in its files.**
+- Dremio estimates did not count the file paths read with every row of a table that has delete files, or resize a filtered read of an older snapshot at that snapshot.
 - Databricks estimates did not count file footers, which a scan reads again (a table of small files read whole can count more than its size). Delta tables are now priced from `DESCRIBE DETAIL`: file sizes plus footers, instead of the plan's `sizeInBytes`.
 - Databricks estimates could be below what was read on tables with deleted rows (3.3x on a live table of small files), because each deletion vector is read with about 2 MiB of read-ahead. That is now counted. A table read `VERSION AS OF` is sized by that version's files, and has no estimate when they cannot be looked up.
 - Trino estimates on file-based connectors could be far below what Trino read (2.8x for one column of many small files; 0 for `count(*)` on Hive), because small files are read whole. Iceberg scans are now sized from the table's file list, other file-based scans at every column's width. **Hive, Delta Lake and Hudi tables now need column statistics (`ANALYZE`) when cost rules are on.**
