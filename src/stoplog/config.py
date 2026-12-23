@@ -105,6 +105,12 @@ class DatabricksConnection(_Strict):
     #: Serve an identity that holds write privileges (MODIFY, CREATE ..., ownership).
     #: Only for a policy that allowlists writes.
     allow_write_grants: bool = False
+    #: Price a partition filter by looking up the sizes of the files it leaves, before the
+    #: query. At most this many seconds; 0 turns it off, and a filtered table is then
+    #: priced at its full size.
+    lookup_timeout_seconds: int = Field(default=5, ge=0, le=60)
+    #: Only for tables at least this big; smaller ones are priced at their full size.
+    lookup_min_bytes: int = Field(default=64 * 1024**2, ge=0)
 
     @model_validator(mode="after")
     def _one_sign_in(self):

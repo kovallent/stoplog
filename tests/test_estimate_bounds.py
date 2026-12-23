@@ -16,7 +16,8 @@ from stoplog.adapters.dremio import (
     compile_partition_filter,
     partition_values,
 )
-from stoplog.adapters.mysql import STALE_STATS_MARGIN, MySQLAdapter, constant_conditions, innodb_pages
+from stoplog.adapters.lookups import constant_conditions
+from stoplog.adapters.mysql import STALE_STATS_MARGIN, MySQLAdapter, innodb_pages
 from stoplog.adapters.postgres import INDEX_DESCENT_PAGES, PostgresAdapter
 
 META = (15_220_736, 1_589_248, 100_000)  # data_length, index_length, table_rows
@@ -304,7 +305,7 @@ def test_mysql_lookup_conditions_hold_only_columns_and_literals():
         "SELECT * FROM t a WHERE a.d >= DATE '2026-01-01' AND a.d < '2026-02-01' AND d IN (SELECT x FROM u) "
         "AND a.d = b AND d = SLEEP(5) AND other = 3 AND d = @v AND d BETWEEN 1 AND 2"
     )
-    got = {c.sql(dialect="mysql") for c in constant_conditions(sql, {"d"})}
+    got = {c.sql(dialect="mysql") for c in constant_conditions(sql, {"d"}, "mysql")}
     assert got == {"d >= '2026-01-01'", "d < '2026-02-01'", "d BETWEEN 1 AND 2"}
 
 

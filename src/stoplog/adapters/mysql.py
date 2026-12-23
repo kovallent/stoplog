@@ -35,6 +35,7 @@ from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
+from .lookups import constant_conditions
 
 SAFE_PRIVILEGES = {"SELECT", "SHOW VIEW", "SHOW DATABASES", "USAGE"}
 #: Access types that read a whole index or table each time they run.
@@ -100,39 +101,6 @@ MAX_INLINE_ROW_BYTES = 7000
 
 def _quote(ident: str) -> str:
     return "`" + ident.replace("`", "``") + "`"
-
-
-def constant_conditions(sql: str, columns: set[str], dialect: str = "mysql") -> list[Any]:
-    """The query's comparisons (=, <, <=, >, >=, BETWEEN, IN, LIKE) between one of
-    `columns` and literals, with table qualifiers removed, wherever they appear. They are
-    only candidates for a lookup: whether they describe what the query's own index access
-    reads is decided by the server's description of both ranges."""
-    import sqlglot
-    from sqlglot import exp
-
-    kinds = (exp.EQ, exp.LT, exp.LTE, exp.GT, exp.GTE, exp.Between, exp.In, exp.Like)
-    allowed = (exp.Literal, exp.Neg, exp.Cast, exp.DataType, exp.Identifier, exp.Date, exp.Boolean, exp.Paren)
-    out: list[Any] = []
-    for node in sqlglot.parse_one(sql, read=dialect).find_all(*kinds):
-        cols = list(node.find_all(exp.Column))
-        if len(cols) != 1 or cols[0].name.lower() not in columns or node.args.get("query"):
-            continue
-        if any(not isinstance(n, (*kinds, exp.Column, *allowed)) for n in node.walk()):
-            continue
-        if any(isinstance(n, kinds) and n is not node for n in node.walk()):
-            continue
-        node = node.copy()
-        for c in node.find_all(exp.Column):
-            c.set("table", None)
-            c.set("db", None)
-            c.set("catalog", None)
-        # DATE '...' parses as a cast; the server compares the plain string the same way.
-        for cast in list(node.find_all(exp.Cast)):
-            if isinstance(cast.this, exp.Literal) and cast.this.is_string:
-                cast.replace(cast.this)
-        if node not in out:
-            out.append(node)
-    return out
 
 
 #: Strict, predictable parsing: no ANSI_QUOTES ("..." stays a string) and backslash
@@ -610,7 +578,7 @@ class MySQLAdapter(Adapter):
         parts = [str(p).lower() for p in t.get("used_key_parts") or []]
         if info is None or not parts or parts != info["columns"][: len(parts)]:
             return None
-        found = constant_conditions(sql, set(parts))
+        found = constant_conditions(sql, set(parts), "mysql")
         if not found:
             return None
         where = exp.and_(*found).sql(dialect="mysql")
