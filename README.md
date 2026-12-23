@@ -37,7 +37,7 @@ pip install stoplog
 stoplog demo
 ```
 
-Needs Python 3.11 or later. Stoplog is in alpha, so PyPI has pre-releases only (the latest is `0.1.0a2`); a plain `pip install stoplog` installs it. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
+Needs Python 3.11 or later. Stoplog is in alpha, so PyPI has pre-releases only (the latest is `0.1.0a3`); a plain `pip install stoplog` installs it. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
 
 The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
@@ -115,12 +115,12 @@ Every estimate carries an accuracy tier, shown to the agent, the approver and th
 | Databricks | Delta file sizes for the tables in `EXPLAIN COST`, DBUs from throughput | `heuristic` | `STATEMENT_TIMEOUT`, optional capped routing warehouse | [databricks.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/databricks.md) |
 | Postgres | `EXPLAIN (FORMAT JSON)` total cost × block size (page-equivalents) | `heuristic` | `statement_timeout`, `lock_timeout`, read-only transaction | [postgres.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/postgres.md) |
 | ClickHouse | `EXPLAIN ESTIMATE` rows after index pruning × stored bytes per row | `heuristic` | `max_execution_time`, `max_rows_to_read` set just above the estimate, `readonly=1` | [clickhouse.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/clickhouse.md) |
-| Trino | `EXPLAIN (TYPE IO, FORMAT JSON)` estimated input bytes | `heuristic` | `query_max_execution_time`, `query_max_scan_physical_bytes` set just above the estimate, read-only transaction | [trino.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/trino.md) |
-| MySQL, MariaDB | `EXPLAIN FORMAT=JSON` bytes read (MySQL) or rows × row length (MariaDB) | `heuristic` | `max_execution_time` / `max_statement_time`, read-only transaction | [mysql.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/mysql.md) |
+| Trino | `EXPLAIN (TYPE IO, FORMAT JSON)` rows, sized by the file list (Iceberg) or every column's width (Hive, Delta Lake, Hudi); output bytes on other connectors | `heuristic` | `query_max_execution_time`, `query_max_scan_physical_bytes` set just above the estimate, read-only transaction | [trino.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/trino.md) |
+| MySQL, MariaDB | `EXPLAIN FORMAT=JSON` tables at full size + 10%; unique-key lookups and measured index ranges at the pages they read | `heuristic` | `max_execution_time` / `max_statement_time`, read-only transaction | [mysql.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/mysql.md) |
 | SQL Server | `SHOWPLAN_XML` operator I/O cost turned back into 8 KiB pages | `heuristic` | query timeout (server cancels on attention), `LOCK_TIMEOUT`, `QUERY_GOVERNOR_COST_LIMIT` at twice the checked plan cost, plan must be one `SELECT`, rolled back | [sqlserver.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/sqlserver.md) |
 | Oracle | `EXPLAIN PLAN`: full scans from block statistics, other access from `IO_COST` | `heuristic` | `call_timeout` (server stops the call), plan must be a `SELECT`, read-only transaction | [oracle.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/oracle.md) |
-| StarRocks | `EXPLAIN COSTS` rows × column width per scan | `heuristic` | `query_timeout`, `sql_select_limit`, plan may only have a `RESULT SINK` | [starrocks.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/starrocks.md) |
-| Dremio | `EXPLAIN PLAN` rows × column widths per scan, filtered scans at full size | `heuristic` | job cancelled on the server at the timeout, plan must not write | [dremio.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/dremio.md) |
+| StarRocks | rows of the tablets listed by `EXPLAIN COSTS` × column width | `heuristic` | `query_timeout`, `sql_select_limit`, plan may only have a `RESULT SINK` | [starrocks.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/starrocks.md) |
+| Dremio | `EXPLAIN PLAN` rows × column widths per scan, text measured; filtered scans at full size except pruned Iceberg partitions | `heuristic` | job cancelled on the server at the timeout, plan must not write | [dremio.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/dremio.md) |
 | DuckDB | `EXPLAIN (FORMAT JSON)` + table stats | `heuristic` (simulated pricing) | interrupt on timeout | [duckdb.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/duckdb.md) |
 
 Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio do not bill per query, so their USD figure is a scan-price proxy (`usd_per_tib`) that lets the same cost rules work on every warehouse; byte caps (`cost.approval_bytes`, `cost.max_bytes`) work too. Rates (`credit_usd`, `usd_per_tib`, `dbu_usd`) come from your connection config: set them to your contract. Details in [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
@@ -182,7 +182,14 @@ The test suite adds about 19,000 generated cases on top of the corpus (`tests/ad
 
 ## Recent work
 
-New in the `0.1.0a2` pre-release (2026-12-15) since `0.1.0a1`; the full list is in [`CHANGELOG.md`](https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md).
+New in the `0.1.0a3` pre-release (2026-12-23); the full list, with what to check when upgrading, is in [`CHANGELOG.md`](https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md).
+
+- **Estimates that were too low are fixed.** New live probes found StarRocks, Trino, Dremio and Databricks queries priced below what the warehouse read (Trino up to 2.8x, Databricks 3.3x, Dremio 15x, StarRocks 58x). On the same probes, no estimate is now below the engine's own counter.
+- **Filtered queries are priced closer to what they read.** One day of a partitioned Databricks table: 0.76 MB instead of 585 MB (it read 0.75 MB). One day of a Dremio Iceberg table: 71 KB instead of 6.6 MB. StarRocks counts exactly the tablets a query reads, and MySQL and MariaDB can measure an index range.
+- **Small lookup queries, on by default.** To get those prices, Stoplog may first run a time-limited query of its own on MySQL, MariaDB, Databricks and Dremio. `lookup_timeout_seconds: 0` turns it off.
+- **No price, no run.** Where a safe price is not possible (Hive tables without `ANALYZE`, Dremio list, map and struct columns), cost rules block the query and the message says why.
+
+From `0.1.0a2` (2026-12-15):
 
 - **Tighter Snowflake estimates.** Estimates now come from the micro-partitions `EXPLAIN` assigns to the query, plus 1%, so a filtered query is priced about 4x closer to what it reads (one month of a date-partitioned table: 109 MB instead of 432 MB). On 21 of 21 live accuracy queries the estimate stayed above the bytes the scan actually read. The live accuracy tests on self-hosted engines now fail on any under-estimate wherever the engine reports what it read.
 - **Snowflake warehouse costs.** Adaptive warehouses bill per query at a rate Snowflake does not publish, so Stoplog blocks them while cost rules, budgets or routing are on. Generation 2, resized and routed warehouses are now priced from the warehouse that actually runs the query.

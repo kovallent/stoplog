@@ -57,5 +57,5 @@ Details: [`docs/COST_ESTIMATES.md`](../COST_ESTIMATES.md#starrocks).
 
 ## Known limits
 
-- The pruned-scan bound above needs a multi-node or shared-nothing cluster that reports row counts before it can be called verified.
+- Tablet row counts are verified on the single-node image only; clusters with several replicas and shared-data clusters are untested.
 - External catalogs (Hive, Iceberg through StarRocks) are untested; the `catalog` setting exists but CI uses the default catalog.
