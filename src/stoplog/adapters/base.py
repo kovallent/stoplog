@@ -79,6 +79,22 @@ class Adapter(ABC):
     default_catalog: str = ""
     default_db: str = ""
 
+    @property
+    def target(self) -> str:
+        """Which warehouse this is, for a person approving a query and for binding the
+        approval to it. No secrets."""
+        conf = getattr(self, "conf", None)
+        where = [
+            str(v)
+            for k in ("account", "project", "server_hostname", "host", "port", "service_name", "warehouse", "http_path")
+            if (v := getattr(conf, k, None)) is not None
+        ]
+        path = getattr(self, "path", None)
+        if isinstance(path, str):
+            where.append(path)
+        names = ".".join(p for p in (self.default_catalog, self.default_db) if p)
+        return " ".join(p for p in (self.name, *where, names) if p)
+
     def preflight(self) -> list[str]:
         """Check the connection is safe to serve. Return warnings; raise PreflightError
         to refuse. Default: nothing to check."""

@@ -46,6 +46,8 @@ Then run `stoplog doctor --policy policies.yaml`.
 
 - **Source:** `EXPLAIN ESTIMATE` returns, per MergeTree table, the rows in the granules left after primary-key and partition pruning, an upper bound on rows read. Bytes = rows × the table's average uncompressed bytes per row over all columns (`system.tables.total_bytes_uncompressed`), the unit ClickHouse's own `read_bytes` uses.
 - **Measured live** (seven query shapes against `read_bytes`): no estimate is below what ClickHouse read; the closest ratio is 1.0005. Compressed sizes, used before, under-counted by about 4x.
+- **Subqueries outside `FROM`** (including `IN (SELECT ...)`) are priced at the full size of every table the query reads, without `EXPLAIN`: ClickHouse would run them while explaining. Rewrite them as a `JOIN` to get a pruned estimate.
+- **Strings** count 8 more bytes per row, and nested strings (arrays, maps) more, because `read_bytes` counts them in memory.
 - **Fails closed:** a referenced table that is not MergeTree (Memory, Log, engines over other systems, or a view over one) has no estimate, and cost rules block the query. A server too old to report `total_bytes_uncompressed` fails every estimate.
 - **Tier:** `heuristic`. Self-hosted ClickHouse does not bill per query (ClickHouse Cloud bills compute time), so USD is a scan-price proxy.
 

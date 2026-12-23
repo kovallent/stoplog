@@ -26,6 +26,9 @@ from .budget import BudgetTracker
 from .cost import CostEstimate
 from .policy import Action, Decision, Policy, cost_decision, static_decision
 
+#: How long a request waits for a free estimate slot before it is refused.
+ESTIMATE_WAIT_S = 30.0
+
 
 @dataclass
 class Outcome:
@@ -97,6 +100,9 @@ class Guard:
         self.approvals = approvals or ApprovalStore(policy.approvals)
         self.rules = policy.guard_rules(default_catalog=adapter.default_catalog, default_db=adapter.default_db)
         self._slots = threading.BoundedSemaphore(policy.limits.max_concurrent_queries)
+        #: Estimates run queries of their own on some warehouses (EXPLAIN, capped lookups),
+        #: so they are limited too, apart from the slots that run agents' queries.
+        self._estimate_slots = threading.BoundedSemaphore(policy.limits.max_concurrent_queries)
         self._fingerprint = policy.fingerprint()
         analyze("SELECT 1", adapter.dialect, self.rules)  # warm sqlglot's dialect caches
 
@@ -250,7 +256,9 @@ class Guard:
             if approval_id:
                 o.approval_id = approval_id
                 try:
-                    self.approvals.consume(approval_id, sql=run_sql, agent_id=agent_id, mark_used=False)
+                    self.approvals.consume(
+                        approval_id, sql=run_sql, agent_id=agent_id, target=self.adapter.target, mark_used=False
+                    )
                     approved = True
                 except ApprovalError as e:
                     self._finish(o, "blocked", [Finding("approval", str(e))])
@@ -261,10 +269,25 @@ class Guard:
             estimate: CostEstimate | None = None
             if self.policy.cost.active or self.policy.budgets.active or self.policy.routing.active:
                 t1 = time.perf_counter()
+                if not self._estimate_slots.acquire(timeout=ESTIMATE_WAIT_S):
+                    self._finish(
+                        o,
+                        "blocked",
+                        [
+                            Finding(
+                                "concurrency",
+                                f"More than {self.policy.limits.max_concurrent_queries} concurrent estimates; retry later.",
+                            )
+                        ],
+                    )
+                    self._audit("query", o, analysis=analysis, purpose=purpose, **ctx)
+                    return o
                 try:
                     estimate = self.adapter.estimate(run_sql)
                 except Exception as e:  # adapters should not raise, but fail closed if they do
                     estimate = CostEstimate.failed(self.adapter.name, f"{type(e).__name__}: {e}")
+                finally:
+                    self._estimate_slots.release()
                 o.estimate_ms = (time.perf_counter() - t1) * 1000
                 o.estimate = _estimate_dict(estimate)
                 if estimate.error:
@@ -369,6 +392,7 @@ class Guard:
                         reasons=o.reasons,
                         estimate=o.estimate or {},
                         tables=sorted({t.qualified for t in analysis.tables}),
+                        target=self.adapter.target,
                     )
                     o.approval_id = req.id
                     err = self.approvals.notify(req)
@@ -427,7 +451,9 @@ class Guard:
                 return o
             try:
                 if approved and approval_id:
-                    self.approvals.consume(approval_id, sql=run_sql, agent_id=agent_id, mark_used=True)
+                    self.approvals.consume(
+                        approval_id, sql=run_sql, agent_id=agent_id, target=self.adapter.target, mark_used=True
+                    )
                 o.status = status
                 # Audit BEFORE execution. If this fails, nothing runs.
                 self._audit("decision", o, analysis=analysis, purpose=purpose, **ctx)

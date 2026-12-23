@@ -330,8 +330,11 @@ class DremioAdapter(Adapter):
         self._full_scan_cache: dict[str, tuple[float, int]] = {}
         #: Bytes of one text column in one version of a table, under one partition filter.
         self._text_cache: dict[tuple[str, str, str, str], int] = {}
-        self.default_catalog = ""
-        self.default_db = ".".join(conf.context or [])
+        # The last two folders of the context are the `catalog.db` of an unqualified name,
+        # so a rule on `lake.sales.users_pii` or `sales.users_pii` covers it.
+        context = list(conf.context or [])
+        self.default_db = context[-1] if context else ""
+        self.default_catalog = context[-2] if len(context) > 1 else ""
 
     @classmethod
     def connect(cls, conf) -> DremioAdapter:
@@ -691,12 +694,17 @@ class DremioAdapter(Adapter):
             'SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA."TABLES" '
             "WHERE TABLE_TYPE <> 'SYSTEM_TABLE' AND TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'sys') ORDER BY 1, 2"
         )
-        return [{"database": "", "schema": s, "name": t, "rows": None} for s, t in rows]
+        # TABLE_SCHEMA is the whole path (`lake.sales`); policy patterns name its last parts.
+        out = []
+        for path, t in rows:
+            catalog, _, schema = str(path).rpartition(".")
+            out.append({"database": catalog.rpartition(".")[2], "schema": schema, "name": t, "rows": None})
+        return out
 
     def describe_table(self, table: str) -> list[dict]:
         parts = [p.strip('"') for p in table.split(".")]
         name = parts[-1]
-        schema = ".".join(parts[:-1]) if len(parts) >= 2 else self.default_db
+        schema = ".".join(parts[:-1]) if len(parts) >= 2 else ".".join(self.conf.context or [])
 
         def lit(v: str) -> str:
             return "'" + v.replace("'", "''") + "'"

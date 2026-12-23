@@ -14,6 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .adapters.base import Adapter
+from .policy import load_yaml
 
 
 class _Strict(BaseModel):
@@ -353,7 +354,10 @@ def _resolve_env(value):
 def load_connection(path: str | Path | None, override: dict | None = None) -> Connection:
     raw: dict = {}
     if path is not None:
-        data = yaml.safe_load(Path(path).read_text()) or {}
+        try:
+            data = load_yaml(path) or {}
+        except yaml.YAMLError as e:
+            raise ConfigError(f"cannot read {path}: {e}") from e
         raw = data.get("connection") or {}
     if override:
         raw = {**raw, **override}

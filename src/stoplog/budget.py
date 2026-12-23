@@ -3,10 +3,15 @@
 Spend is *reserved* at the estimate before a query runs, so parallel queries cannot
 overrun a budget together, then settled at the actual cost when the warehouse reports
 one (BigQuery bytes billed) or kept at the estimate otherwise.
+
+The per-agent budget is shared by every Stoplog process that uses the same state file
+(each stdio client starts its own): a reservation takes a file lock, reads the other
+processes' spend, and writes its own before the lock is released.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -19,6 +24,52 @@ from typing import Any
 from .ast_guard import Finding
 from .cost import _sane
 from .policy import BudgetRules
+
+#: Longest wait for another process to finish updating the state file.
+LOCK_TIMEOUT_S = 10.0
+
+if os.name == "nt":  # pragma: no cover - exercised by the Windows CI job
+    import msvcrt
+
+    def _try_lock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """An exclusive lock between processes, released by the OS if the holder dies."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_TIMEOUT_S
+        while True:
+            try:
+                _try_lock(fd)
+                break
+            except OSError as e:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"budget state file is locked by another process ({path})") from e
+                time.sleep(0.01)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 @dataclass
@@ -42,15 +93,23 @@ class BudgetTracker:
         # entries still count toward the window but can no longer be settled.
         self._agent: dict[str, list[list[Any]]] = {}
         self._path = Path(rules.state_file) if rules.state_file else None
+        self._seen: tuple[int, int, int] | None = None  # the state file's version in memory
         self._load()
 
     # -- persistence ---------------------------------------------------------
     def _load(self) -> None:
+        """Read other processes' spend, if the file changed since this one last did. A
+        file that has gone missing keeps the spend in memory."""
         if not self._path or not self._path.exists():
             return
         try:
+            st = self._path.stat()
+            version = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if version == self._seen:
+                return
             data = json.loads(self._path.read_text())
             self._agent = {k: [list(e) for e in v] for k, v in data.get("agents", {}).items()}
+            self._seen = version
         except (OSError, ValueError) as e:
             # A corrupt budget file must not reset budgets to zero silently.
             raise RuntimeError(f"budget state file {self._path} is unreadable: {e}") from e
@@ -63,6 +122,10 @@ class BudgetTracker:
         tmp.write_text(json.dumps({"agents": self._agent}))
         os.replace(tmp, self._path)
 
+    def _shared(self):
+        """Hold the state file against other processes (nothing to hold without one)."""
+        return _file_lock(self._path.with_suffix(".lock")) if self._path else contextlib.nullcontext()
+
     # -- accounting ----------------------------------------------------------
     def _agent_spend(self, agent_id: str) -> float:
         cutoff = self._clock() - self.rules.agent_window_hours * 3600
@@ -72,6 +135,7 @@ class BudgetTracker:
 
     def snapshot(self, agent_id: str, session_id: str) -> dict:
         with self._lock:
+            self._load()
             return {
                 "session_spent_usd": round(self._session.get(session_id, 0.0), 6),
                 "session_limit_usd": self.rules.per_session_usd,
@@ -83,6 +147,7 @@ class BudgetTracker:
     def check(self, agent_id: str, session_id: str, usd: float) -> Finding | None:
         """Would spending `usd` exceed a budget? Does not reserve."""
         with self._lock:
+            self._load()
             return self._over(agent_id, session_id, usd)
 
     def _over(self, agent_id: str, session_id: str, usd: float) -> Finding | None:
@@ -104,7 +169,8 @@ class BudgetTracker:
 
     def reserve(self, agent_id: str, session_id: str, usd: float) -> tuple[Reservation | None, Finding | None]:
         """Reserve `usd`, or return a blocking Finding if a budget would be exceeded."""
-        with self._lock:
+        with self._lock, self._shared():
+            self._load()
             over = self._over(agent_id, session_id, usd)
             if over:
                 return None, over
@@ -140,8 +206,10 @@ class BudgetTracker:
                 return
             delta = actual_usd - res.usd
             self._session[res.session_id] = max(0.0, self._session.get(res.session_id, 0.0) + delta)
-            for e in self._agent.get(res.agent_id, []):
-                if len(e) > 2 and e[2] == res.id:
-                    e[1] = actual_usd
-                    break
-            self._save()
+            with self._shared():
+                self._load()
+                for e in self._agent.get(res.agent_id, []):
+                    if len(e) > 2 and e[2] == res.id:
+                        e[1] = actual_usd
+                        break
+                self._save()

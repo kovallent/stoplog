@@ -104,6 +104,13 @@ def cmd_doctor(args) -> int:
     return 0
 
 
+def _one_line(text: str) -> str:
+    """Agent text for a listing: one line, with no character that could draw a fake row
+    or reorder the text."""
+    text = " ".join(text.split())
+    return "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in text)
+
+
 def cmd_approvals(args) -> int:
     from .approvals import ApprovalError, ApprovalStore
     from .policy import load_policy
@@ -117,7 +124,7 @@ def cmd_approvals(args) -> int:
         for r in reqs:
             usd = r.estimate.get("usd")
             print(
-                f"{r.id}  {r.status:8}  agent={r.agent_id}  est={f'${usd:.2f}' if usd is not None else '?'} ({r.estimate.get('accuracy', '?')})  {r.sql[:80]}"
+                f"{r.id}  {r.status:8}  agent={r.agent_id}  est={f'${usd:.2f}' if usd is not None else '?'} ({r.estimate.get('accuracy', '?')})  {_one_line(r.sql)[:80]}"
             )
         return 0
     if not args.id:
@@ -132,7 +139,12 @@ def cmd_approvals(args) -> int:
         print(json.dumps(r.to_dict(), indent=2))
         return 0
     # approve / deny: a human at an interactive terminal must confirm.
-    print(json.dumps({"sql": r.sql, "estimate": r.estimate, "reasons": r.reasons, "agent": r.agent_id}, indent=2))
+    print(
+        json.dumps(
+            {"warehouse": r.target, "sql": r.sql, "estimate": r.estimate, "reasons": r.reasons, "agent": r.agent_id},
+            indent=2,
+        )
+    )
     if not sys.stdin.isatty():
         print(
             "refusing: approvals need an interactive terminal, so an agent cannot approve its own query.",

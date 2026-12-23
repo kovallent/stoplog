@@ -15,8 +15,9 @@ from __future__ import annotations
 import fnmatch
 import logging
 import re
+import unicodedata
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import sqlglot
 from sqlglot import exp
@@ -91,7 +92,12 @@ _OPAQUE_NODES: list[tuple[type[exp.Expr], str]] = [
     (exp.Describe, "describe"),
     (exp.Lock, "row_lock"),  # SELECT ... FOR UPDATE takes locks
 ]
-for _name, _kind in (("ExecuteSql", "execute"), ("ExecuteImmediate", "execute"), ("LockingStatement", "lock")):
+for _name, _kind in (
+    ("ExecuteSql", "execute"),
+    ("ExecuteImmediate", "execute"),
+    ("LockingStatement", "lock"),
+    ("QueryTransform", "script"),
+):
     if hasattr(exp, _name):
         _OPAQUE_NODES.append((getattr(exp, _name), _kind))
 
@@ -175,6 +181,27 @@ CATALOG_STATISTICS = [
 _SAFE_TABLE_HINTS = {"nolock", "readuncommitted", "readcommitted", "noexpand"}
 
 
+#: Oracle's built-in packages, in a dotted name.
+_ORACLE_PACKAGE = re.compile(r"(^|\.)(dbms_\w+|utl_\w+|owa_\w+|htp|htf)\.")
+
+#: Reserved T-SQL words that are a statement on their own, so never an unquoted alias.
+_TSQL_STATEMENT_WORDS = {
+    "begin",
+    "break",
+    "checkpoint",
+    "commit",
+    "continue",
+    "reconfigure",
+    "return",
+    "revert",
+    "rollback",
+    "shutdown",
+}
+
+#: Functions whose first argument names a table (or a dictionary) in a string.
+_STRING_TABLE_FUNCTIONS = ("joinget*", "dictget*", "dicthas", "dictisin", "dict_mapping")
+
+
 @dataclass(frozen=True)
 class TableRef:
     """A table read by the query, as written (catalog/db may be empty)."""
@@ -184,6 +211,7 @@ class TableRef:
     catalog: str = ""
     is_function: bool = False  # table-valued function such as read_csv(...)
     is_path: bool = False  # quoted file path used as a table: FROM 'x.csv'
+    is_wildcard: bool = False  # BigQuery wildcard table: every table whose name matches
 
     @property
     def qualified(self) -> str:
@@ -259,6 +287,48 @@ def _norm(s: str) -> str:
     return (s or "").strip().lower()
 
 
+def _fold(s: str) -> str:
+    """The name a server may read `s` as, for block lists. Servers compare names more
+    loosely than ``lower()``: SQL Server ignores character width and invisible characters
+    (``[ｓｓｎ]`` reads ``ssn``), and Trino, Dremio and MariaDB match some letters by
+    their upper case (``"emaıl"`` reads ``email``), all seen live. Accents are dropped
+    too, for accent-insensitive collations. This only ever makes more names match."""
+    s = _norm(s)
+    if s.isascii():
+        return s
+    decomposed = unicodedata.normalize("NFKD", s)
+    kept = "".join(c for c in decomposed if unicodedata.category(c) not in ("Cf", "Cn", "Co", "Mn"))
+    return kept.upper().casefold().strip()
+
+
+def _name_matches(name: str, pattern: str) -> bool:
+    """Block-list match: the name as written, or as a server may fold it."""
+    n, p = _norm(name), _norm(pattern)
+    return fnmatch.fnmatchcase(n, p) or fnmatch.fnmatchcase(_fold(n), _fold(p))
+
+
+def _globs_overlap(a: str, b: str) -> bool:
+    """Whether some name matches both globs (``*`` and ``?``; ``[...]`` counts as any one
+    character). A BigQuery wildcard table (`` `ds.users_*` ``) reads every such name."""
+
+    def tokens(g: str) -> list[str]:
+        return ["*" if t == "*" else "?" if t == "?" or len(t) > 1 else t for t in re.findall(r"\[[^\]]+\]|.", g, re.S)]
+
+    x, y = tokens(a), tokens(b)
+    row = [True] + [False] * len(y)
+    for j, t in enumerate(y):
+        row[j + 1] = row[j] and t == "*"
+    for s in x:
+        new = [row[0] and s == "*"] + [False] * len(y)
+        for j, t in enumerate(y):
+            if s == "*" or t == "*":
+                new[j + 1] = row[j] or row[j + 1] or new[j]
+            else:
+                new[j + 1] = row[j] and (s == t or "?" in (s, t))
+        row = new
+    return row[-1]
+
+
 def table_matches(ref: TableRef, pattern: str, rules: GuardRules, *, unknown_matches: bool) -> bool:
     """Match a table reference against a glob such as `users_pii`, `analytics.*` or
     `prod.analytics.events`.
@@ -273,12 +343,23 @@ def table_matches(ref: TableRef, pattern: str, rules: GuardRules, *, unknown_mat
     if len(pparts) > 3:
         return False
     unknown = False
-    for pp, rp in zip(pparts, rparts):
+    last = len(rparts) - 1
+    for i, (pp, rp) in enumerate(zip(pparts, rparts)):
         if not rp:
             unknown = unknown or pp != "*"
             continue
-        if not fnmatch.fnmatchcase(rp, pp):
-            return False
+        if fnmatch.fnmatchcase(rp, pp):
+            continue
+        if not unknown_matches:
+            return False  # allow lists match the name as written
+        if _name_matches(rp, pp):
+            continue
+        if i == last and ref.is_wildcard and _globs_overlap(rp, pp):
+            continue
+        # `users_pii$files`, `$partitions` (Iceberg metadata tables): the table's own rules apply.
+        if i == last and "$" in rp[1:] and _name_matches(rp[: rp.index("$", 1)], pp):
+            continue
+        return False
     # Every known part matched; an unknown part decides by `unknown_matches`. (Before
     # 2026-12-14 an unknown part returned at once, so `analytics.users_pii` in a block
     # list blocked every unqualified table when the default schema was unknown.)
@@ -294,7 +375,11 @@ def _any_match(ref: TableRef, patterns: Iterable[str], rules: GuardRules, *, unk
 # ---------------------------------------------------------------------------
 
 
-def _table_ref(t: exp.Table) -> TableRef:
+#: `format.\`path\`` reads files directly on Databricks.
+_PATH_FORMATS = {"avro", "binaryfile", "csv", "delta", "iceberg", "json", "orc", "parquet", "text", "xml"}
+
+
+def _table_ref(t: exp.Table, dialect: str = "") -> TableRef:
     this = t.this
     if isinstance(this, exp.Func) or (this is not None and not isinstance(this, exp.Identifier)):
         fname = this.sql_name() if isinstance(this, exp.Func) else type(this).__name__
@@ -313,8 +398,14 @@ def _table_ref(t: exp.Table) -> TableRef:
                 (".csv", ".parquet", ".json", ".jsonl", ".ndjson", ".tsv", ".txt", ".db", ".duckdb")
             )
         )
+        or (isinstance(this, exp.Identifier) and this.quoted and ":" in name and _norm(t.db) in _PATH_FORMATS)
     )
-    return TableRef(name=name, db=t.db, catalog=t.catalog, is_path=bool(is_path))
+    db = t.db
+    if not db and dialect == "postgres" and _norm(name).startswith("pg_"):
+        db = "pg_catalog"  # searched before the connection's schema, and the prefix is reserved
+    return TableRef(
+        name=name, db=db, catalog=t.catalog, is_path=bool(is_path), is_wildcard=dialect == "bigquery" and "*" in name
+    )
 
 
 def _function_name(f: exp.Func) -> str:
@@ -681,6 +772,18 @@ def _analyze_statement(root: exp.Expr, a: Analysis, rules: GuardRules) -> None:
             unsafe = sorted(n for n in names if n not in _SAFE_TABLE_HINTS)
             if unsafe:
                 a.block("table_hint", f"Table hints {', '.join(unsafe)} take locks or force plans; not allowed.")
+        # IDENTIFIER('...') spells a table, column or function name in a string.
+        if isinstance(node, exp.DynamicIdentifier) or (
+            isinstance(node, exp.Anonymous) and _norm(str(node.this)) == "identifier"
+        ):
+            a.block("dynamic_identifier", "IDENTIFIER(...) hides a name from the policy; write the name itself.")
+        # SQL Server needs no semicolon between statements, so in `SELECT 1 FROM t SHUTDOWN`
+        # the last word is a statement; sqlglot reads it as an alias.
+        if _norm(a.dialect) == "tsql" and isinstance(node, (exp.Table, exp.Subquery, exp.Alias)):
+            word = node.args.get("alias")
+            word = word.this if isinstance(word, exp.TableAlias) else word
+            if isinstance(word, exp.Identifier) and not word.quoted and _norm(word.name) in _TSQL_STATEMENT_WORDS:
+                a.block("multiple_statements", f"SQL Server reads '{word.name}' as a second statement; not allowed.")
         # Oracle and Snowflake `seq.NEXTVAL` advances a sequence: a write that no
         # read-only transaction stops and no rollback undoes.
         if isinstance(node, exp.Column) and node.table and _norm(node.name) == "nextval":
@@ -717,7 +820,7 @@ def _analyze_statement(root: exp.Expr, a: Analysis, rules: GuardRules) -> None:
                 table_nodes.append((t, None))
 
     for t, _scope in table_nodes:
-        ref = _table_ref(t)
+        ref = _table_ref(t, _norm(a.dialect))
         a.tables.append(ref)
         if "@" in ref.name and not ref.is_function:
             # Oracle `users_pii@remote_link`: a table on another database, which the
@@ -731,34 +834,70 @@ def _analyze_statement(root: exp.Expr, a: Analysis, rules: GuardRules) -> None:
             if not any(fnmatch.fnmatchcase(ref.name, _norm(p)) for p in rules.allow_table_functions):
                 a.block("table_function", f"Table function '{ref.name}(...)' is not allowed by policy.")
             continue
-        if not rules.allow_catalog_statistics and _any_match(ref, CATALOG_STATISTICS, rules, unknown_matches=True):
+        # BigQuery has none of these, so its wildcard tables need no overlap with `*_tab_columns`.
+        stats_ref = replace(ref, is_wildcard=False)
+        if not rules.allow_catalog_statistics and _any_match(
+            stats_ref, CATALOG_STATISTICS, rules, unknown_matches=True
+        ):
             a.block(
                 "catalog_statistics",
                 f"'{ref.qualified}' holds sampled column values (statistics), which would expose blocked data; "
                 "not allowed by policy.",
             )
             continue
-        if _any_match(ref, rules.table_block, rules, unknown_matches=True):
-            a.block("table_blocked", f"Table '{ref.qualified}' is blocked by policy.")
-        elif rules.table_allow and not _any_match(ref, rules.table_allow, rules, unknown_matches=False):
-            a.block("table_not_allowed", f"Table '{ref.qualified}' is not in the policy allowlist.")
+        _check_table_rules(ref, a, rules)
+        if "$" in ref.name[1:] and _blocked_columns_for(ref, rules):
+            a.block(
+                "catalog_statistics",
+                f"'{ref.qualified}' is a metadata table that can hold values of blocked columns; not allowed.",
+            )
+
+    # 2a. Tables named outside FROM.
+    for ref in _tables_outside_from(root, a):
+        a.tables.append(ref)
+        _check_table_rules(ref, a, rules)
+        if _blocked_columns_for(ref, rules):
+            a.block("column_blocked", f"Reading '{ref.qualified}' this way would expose blocked columns.")
+    for f in root.find_all(exp.Func):
+        if not any(fnmatch.fnmatchcase(_function_name(f), p) for p in _STRING_TABLE_FUNCTIONS):
+            continue
+        arg = f.expressions[0] if f.expressions else f.args.get("this")
+        if not (isinstance(arg, exp.Literal) and arg.is_string):
+            a.block("table_function", f"'{_function_name(f)}' must name its table as a plain string.")
+            continue
+        parts = [p.strip('`" ') for p in str(arg.this).split(".")]
+        ref = TableRef(name=parts[-1], db=parts[-2] if len(parts) > 1 else "")
+        _check_table_rules(ref, a, rules)
+        if _blocked_columns_for(ref, rules):
+            a.block("column_blocked", f"'{_function_name(f)}' on '{ref.qualified}' could expose blocked columns.")
 
     # 2b. FROM/JOIN sources that are not plain tables: fail closed on anything unknown.
     for holder in list(root.find_all(exp.From)) + list(root.find_all(exp.Join)):
-        src = holder.this
-        if isinstance(src, exp.Final) and isinstance(src.this, exp.Table):
+        source = holder.this
+        while isinstance(source, exp.Subquery) and isinstance(source.this, exp.Subquery):
+            source = source.this
+        if isinstance(source, exp.Subquery) and not isinstance(
+            source.this, (*_QUERY_ROOTS, exp.Table, exp.Values, exp.Unnest)
+        ):
+            # DuckDB `(SUMMARIZE t)`, `(PIVOT t ON c)`, `(UNPIVOT t ON c)` read t's columns
+            # outside any SELECT, where the column rules do not look.
+            a.block(
+                "unknown_source", f"Unrecognised FROM source '{type(source.this).__name__}'; blocked (fail-closed)."
+            )
+            continue
+        if isinstance(source, exp.Final) and isinstance(source.this, exp.Table):
             continue  # ClickHouse `FROM t FINAL`: the table itself is checked above
         if isinstance(holder, exp.Join) and _norm(holder.args.get("kind") or "") == "array":
             continue  # ClickHouse ARRAY JOIN expands an array column of the left side
-        if isinstance(src, (exp.Table, exp.Subquery, exp.Unnest, exp.Lateral, exp.Values)):
+        if isinstance(source, (exp.Table, exp.Subquery, exp.Unnest, exp.Lateral, exp.Values)):
             continue
-        if isinstance(src, exp.TableFromRows):
-            fn = src.this
+        if isinstance(source, exp.TableFromRows):
+            fn = source.this
             name = _function_name(fn) if isinstance(fn, exp.Func) else type(fn).__name__.lower()
             if not any(fnmatch.fnmatchcase(name, _norm(p)) for p in rules.allow_table_functions):
                 a.block("table_function", f"Table function 'TABLE({name}(...))' is not allowed by policy.")
             continue
-        a.block("unknown_source", f"Unrecognised FROM source '{type(src).__name__}'; blocked (fail-closed).")
+        a.block("unknown_source", f"Unrecognised FROM source '{type(source).__name__}'; blocked (fail-closed).")
 
     # 2c. Recursive CTEs can run until the timeout.
     if not rules.allow_recursive_ctes:
@@ -775,20 +914,98 @@ def _analyze_statement(root: exp.Expr, a: Analysis, rules: GuardRules) -> None:
         qualified = _qualified_function_name(f)
         a.functions.add(qualified or name)
         for n in filter(None, (name, qualified)):
-            if any(fnmatch.fnmatchcase(n, _norm(p)) for p in rules.function_block):
+            if any(_name_matches(n, p) for p in rules.function_block):
                 a.block("function_blocked", f"Function '{qualified or name}' is blocked by policy.")
                 break
+
+    # Oracle calls a function without arguments without parentheses
+    # (``UTL_INADDR.GET_HOST_NAME``), which parses as a column.
+    if _norm(a.dialect) == "oracle":
+        for c in root.find_all(exp.Column):
+            called = _norm(".".join(p.name for p in c.parts))
+            if _ORACLE_PACKAGE.search(called) and any(_name_matches(called, p) for p in rules.function_block):
+                a.block("function_blocked", f"Function '{called}' is blocked by policy.")
 
     # 4. Per-scope checks: columns, stars, cartesian joins, required filters.
     if scopes is not None:
         for scope in scopes:
             _check_scope(scope, a, rules)
+        if rules.column_block or rules.required_filters:
+            _check_aliased_joins(root, a, rules)
+            checked = {id(scope.expression) for scope in scopes}
+            if any(id(sel) not in checked for sel in root.find_all(exp.Select)):
+                a.block("scope_unresolved", "Column and filter rules could not be verified for this query; blocked.")
+        if rules.column_block and not isinstance(root, _QUERY_ROOTS):
+            _check_statement_columns(root, [t for t, _ in table_nodes if t.find_ancestor(exp.Select) is None], a, rules)
     else:
         if rules.column_block or rules.required_filters:
             a.block("scope_unresolved", "Column and filter rules could not be verified for this query; blocked.")
         for sel in root.find_all(exp.Select):
             if rules.block_cartesian_joins:
                 _check_cartesian(sel, a)
+
+
+def _check_table_rules(ref: TableRef, a: Analysis, rules: GuardRules) -> None:
+    if _any_match(ref, rules.table_block, rules, unknown_matches=True):
+        a.block("table_blocked", f"Table '{ref.qualified}' is blocked by policy.")
+    elif rules.table_allow and not _any_match(ref, rules.table_allow, rules, unknown_matches=False):
+        a.block("table_not_allowed", f"Table '{ref.qualified}' is not in the policy allowlist.")
+
+
+def _tables_outside_from(root: exp.Expr, a: Analysis) -> list[TableRef]:
+    """ClickHouse ``x IN users_pii`` reads the table `users_pii`, though it parses as a
+    column. A name the query defines itself (an alias, a CTE) is not a table."""
+    if _norm(a.dialect) != "clickhouse":
+        return []
+    own = {_norm(n.alias) for n in root.find_all(exp.Alias, exp.CTE)}
+    out = []
+    for node in root.find_all(exp.In):
+        right = node.args.get("field") or (node.expressions[0] if len(node.expressions) == 1 else None)
+        while isinstance(right, exp.Paren):
+            right = right.this
+        if isinstance(right, exp.Column) and isinstance(right.this, exp.Identifier):
+            ref = TableRef(name=right.name, db=right.table)
+            if ref.db or _norm(ref.name) not in own:
+                out.append(ref)
+    return out
+
+
+def _check_aliased_joins(root: exp.Expr, a: Analysis, rules: GuardRules) -> None:
+    """``(customers c JOIN orders o ON ...) AS z`` renames c and o to z, and can rename
+    their columns (``AS z(a, b)``), so rules on the tables inside cannot be followed."""
+    for sub in root.find_all(exp.Subquery):
+        inner = sub.this
+        while isinstance(inner, exp.Subquery):
+            inner = inner.this
+        if not sub.args.get("alias") or not isinstance(inner, exp.Table):
+            continue
+        for t in [inner, *(n for n in _own_nodes(inner) if isinstance(n, exp.Table))]:
+            ref = _table_ref(t, _norm(a.dialect))
+            if not ref.is_function and (_blocked_columns_for(ref, rules) or _filters_for(ref, rules)):
+                a.block(
+                    "aliased_join",
+                    f"An alias on a parenthesised join hides which columns of '{ref.qualified}' are read; "
+                    "alias each table instead.",
+                )
+
+
+def _filters_for(ref: TableRef, rules: GuardRules) -> bool:
+    return any(table_matches(ref, p, rules, unknown_matches=True) for p in rules.required_filters)
+
+
+def _check_statement_columns(root: exp.Expr, tables: list[exp.Table], a: Analysis, rules: GuardRules) -> None:
+    """Blocked columns read by a write outside any SELECT: ``UPDATE ... FROM``, ``MERGE``
+    and ``RETURNING``. Any mention of a blocked column's name blocks."""
+    refs = [r for r in (_table_ref(t, _norm(a.dialect)) for t in tables) if not r.is_function]
+    protected = [(r, cols) for r in refs if (cols := _blocked_columns_for(r, rules))]
+    for n in _own_nodes(root):
+        names = [p.name for p in n.parts] if isinstance(n, exp.Column) else []
+        for ref, cols in protected:
+            if (isinstance(n, exp.Star) and not isinstance(n.parent, exp.Count)) or any(
+                _name_matches(x, c) for x in names for c in cols
+            ):
+                a.block("column_blocked", f"This statement reads blocked columns of '{ref.qualified}'.")
+                return
 
 
 def _is_cte_reference(t: exp.Table, root: exp.Expr) -> bool:
@@ -849,6 +1066,17 @@ def _is_bare_order_alias(col: exp.Column, select: exp.Select) -> bool:
     )
 
 
+def _column_owner(parts: list[str], known: set[str]) -> list[tuple[str | None, str]]:
+    """The (source, column) readings of a dotted name such as ``c.email``, ``email.x``
+    (a field of the struct ``email``), ``c.email.x`` or ``ds.customers.email``. A source
+    of None means any source may own the column."""
+    if len(parts) == 1:
+        return [(None, parts[0])]
+    out: list[tuple[str | None, str]] = [(p, col) for p, col in zip(parts, parts[1:]) if p in known]
+    # No part is a source of this query: a struct, or a table named with its schema.
+    return out or [(None, p) for p in parts]
+
+
 def _check_columns(scope: Scope, expr: exp.Select, table_sources: dict, a: Analysis, rules: GuardRules) -> None:
     """Blocked columns, read in any clause of this scope or through anything that
     expands to every column of a table (stars, whole-row references, COLUMNS(...),
@@ -858,17 +1086,23 @@ def _check_columns(scope: Scope, expr: exp.Select, table_sources: dict, a: Analy
 
     # Unqualified names can also reach the tables of enclosing scopes (correlation).
     outer: dict[str, list[str]] = {}
+    known = {_norm(alias) for alias in scope.sources}
     parent = scope.parent
     while parent is not None:
         for alias, src in parent.sources.items():
+            if _norm(alias) in known:
+                continue  # shadowed by a nearer source
             if isinstance(src, exp.Table) and not _table_ref(src).is_function:
-                cols = _blocked_columns_for(_table_ref(src), rules)
+                cols = _blocked_columns_for(_table_ref(src, _norm(a.dialect)), rules)
                 if cols:
                     outer.setdefault(_norm(alias), cols)
+        known |= {_norm(alias) for alias in parent.sources}
         parent = parent.parent
+    if not with_blocked and not outer:
+        return
 
     def hit(col_name: str, cols: list[str]) -> bool:
-        return any(fnmatch.fnmatchcase(_norm(col_name), _norm(c)) for c in cols)
+        return any(_name_matches(col_name, c) for c in cols)
 
     def report(col_name: str, alias: str) -> None:
         a.block("column_blocked", f"Column '{col_name}' of '{table_sources[alias][1].qualified}' is blocked by policy.")
@@ -890,10 +1124,17 @@ def _check_columns(scope: Scope, expr: exp.Select, table_sources: dict, a: Analy
     for col in columns.values():
         if _is_star(col) is not None:
             continue
-        q = _norm(col.table)
-        if q:
-            if q in blocked and hit(col.name, blocked[q]):
-                report(col.name, q)
+        if isinstance(col.this, exp.Parameter):
+            continue  # Snowflake `c.$2`: see the positional check below
+        parts = [_norm(p.name) for p in col.parts]
+        if len(parts) > 1:
+            for owner, name in _column_owner(parts, known):
+                for alias, cols in blocked.items():
+                    if owner in (None, alias) and hit(name, cols):
+                        report(name, alias)
+                for alias, cols in outer.items():
+                    if owner in (None, alias) and hit(name, cols):
+                        a.block("column_blocked", f"Column '{name}' of '{alias}' in an enclosing query is blocked.")
             continue  # qualified by a CTE/derived table: inspected in its own scope
         if _is_bare_order_alias(col, expr):
             continue
@@ -916,16 +1157,23 @@ def _check_columns(scope: Scope, expr: exp.Select, table_sources: dict, a: Analy
                 f"The whole-row reference '{col.name}' would expose blocked columns of an enclosing query.",
             )
 
-    if not with_blocked:
-        return
     for n in _own_nodes(expr):
+        # Snowflake `$2` and SQL Server `$IDENTITY` read a table column without its name.
+        unnamed = isinstance(n, exp.Parameter) and isinstance(n.this, exp.Literal) and not n.this.is_string
+        if _norm(a.dialect) == "tsql" and isinstance(n, exp.Column) and n.name.startswith("$"):
+            unnamed = True
+        if unnamed:
+            a.block("column_blocked", f"'{n.sql()}' may read a blocked column; name the column.")
         star = _is_star(n)
         if star is not None:
             if isinstance(n.parent, exp.Count) or (isinstance(n, exp.Star) and isinstance(n.parent, exp.Column)):
                 continue  # count(*) reads no column values
             for alias, cols in with_blocked.items():
-                if star == "" or star == alias:
+                if star in ("", alias) or star not in known:
                     expose("SELECT *" if n.parent is expr else f"'{n.parent.sql()}'", alias, cols)
+            for alias in outer:  # `c.*` inside a LATERAL or correlated subquery
+                if star and (star == alias or star not in known):
+                    a.block("column_blocked", f"'{n.sql()}' would expose blocked columns of an enclosing query.")
         elif isinstance(n, _EXPANDING_NODES):
             for alias, cols in with_blocked.items():
                 expose(f"'{n.sql()}'", alias, cols)
@@ -945,13 +1193,27 @@ def _check_scope(scope: Scope, a: Analysis, rules: GuardRules) -> None:
     if not isinstance(expr, exp.Select):
         return
     table_sources = {
-        _norm(alias): (src, _table_ref(src))
+        _norm(alias): (src, _table_ref(src, _norm(a.dialect)))
         for alias, src in scope.sources.items()
         if isinstance(src, exp.Table) and not _table_ref(src).is_function
     }
 
+    if rules.column_block or rules.required_filters:
+        # `customers "C" JOIN orders c`: two sources whose names differ only in case.
+        if len({_norm(alias) for alias in scope.sources}) != len(scope.sources):
+            a.block("ambiguous_alias", "Two tables have aliases that differ only in case; give them distinct names.")
+        for src, ref in table_sources.values():
+            table_alias = src.args.get("alias")
+            if isinstance(table_alias, exp.TableAlias) and table_alias.args.get("columns"):
+                if _blocked_columns_for(ref, rules) or _filters_for(ref, rules):
+                    a.block(
+                        "renamed_columns",
+                        f"A column list on the alias of '{ref.qualified}' renames its columns, which hides them from "
+                        "the policy; use the table's own column names.",
+                    )
+
     # Columns
-    if rules.column_block and table_sources:
+    if rules.column_block:
         _check_columns(scope, expr, table_sources, a, rules)
 
     if any(

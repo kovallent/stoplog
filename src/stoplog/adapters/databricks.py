@@ -144,7 +144,7 @@ _WRITE_OP = re.compile(
 #: and shows no UDF node. So any UDF node counts.
 _OUTSIDE = re.compile(
     r"(\b\w*EvalPython\w*|\bPythonUDF\w*|\bPythonUDTF\w*|\b\w*Scalar(?:Python)?UDF\w*|\b\w*UDTF\w*|\b\w*AggregateUDF\w*|\bUDF_\w+#|\bai_[a-z_]+\s*\(|\bhttp_request\s*\(|\bvector_search\s*\(|"
-    r"\bremote_query\s*\(|\bpython_udf\b)",
+    r"\bremote_query\s*\(|\bpython_udf\b|\b\w*ScriptTransformation\w*)",
     re.I,
 )
 

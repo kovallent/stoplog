@@ -4,6 +4,33 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+An internal security review of the guard, policies, budgets and approvals. **Upgrade if you rely on blocked tables or columns, or use ClickHouse:** in 0.1.0a3 and earlier, some queries could read a blocked column or table.
+
+**Migrations from 0.1.0a3.** Policy files need no new settings, but some that loaded before are now refused, and some queries that ran are now blocked:
+- A policy or connection file with the same key twice is an error. Before, the last one silently won, so an earlier `tables.block` could be dropped.
+- A table pattern may have at most 3 parts (`catalog.schema.table`) and a column pattern at most 4, with no empty part. Longer ones never matched anything.
+- `functions.block` in a policy replaces the default list, so a policy that sets it must add the new entries below itself.
+- Approvals given before the upgrade are refused; ask for them again.
+- ClickHouse: queries with a subquery outside `FROM` are priced at the full size of every table they read, and tables with string columns cost more than before. Review `max_bytes` and `approval_bytes`.
+- Dremio: with a `context` of several folders, the last two are the schema and catalog that table patterns match.
+
+### Security
+- Blocked columns could be read under another name: a column alias list (`customers AS x(a, b, c)`), an alias on a parenthesised join, `SELECT c.*` inside a lateral or correlated subquery, two aliases that differ only in case, fields of a blocked struct column, Snowflake `$1`, `IDENTIFIER(...)`, and DuckDB `SUMMARIZE`, `PIVOT` and `UNPIVOT` in `FROM`. All are blocked (new rules `renamed_columns`, `aliased_join`, `ambiguous_alias` and `dynamic_identifier`); two aliases that differ only in case are refused on any table, so rename one.
+- Look-alike names: block lists now also match the letters a server may treat as equal (full-width, dotless i, long s) and ignore invisible characters. Allow lists still match the name as written.
+- Blocked tables could be read through BigQuery wildcard tables (`` `ds.users_*` ``), Iceberg metadata tables (`"users_pii$files"`), ClickHouse `x IN users_pii`, `joinGet` and `dictGet`, and Postgres `ts_stat` and `ts_rewrite`, which run SQL given as a string.
+- Allowlisted `UPDATE ... FROM`, `MERGE` and `RETURNING` could copy a blocked column.
+- Databricks `TRANSFORM ... USING` (runs a script) is blocked, and so are T-SQL statements that follow a query without a semicolon (`... FROM orders SHUTDOWN`).
+- `functions.block` adds, among others, `ts_stat`, `ts_rewrite`, `crosstab*`, `http_*`, `net.http_*`, `cron.*`, `aws_s3.*`, `aws_lambda.*`, `get_query_dump*`, `inspect_*`, `get_presigned_url` and the MySQL replication wait functions.
+- The per-agent budget is shared by every Stoplog process that uses the same `budgets.state_file`. Before, each process could spend the whole budget.
+- An approval is good only for the warehouse connection it was given for, also when several servers share one approval store. `stoplog approvals approve` shows that warehouse, and `approvals list` prints each query on one line with control characters escaped.
+- The HTTP server closes WebSocket connections, which skipped the token check. Stoplog serves nothing over them.
+
+### Fixed
+- ClickHouse runs subqueries outside `FROM` while it explains a query, so an estimate could read whole tables before any decision, and did not count them. Such queries are no longer sent to `EXPLAIN`; every table they read is priced in full.
+- ClickHouse estimates were up to 2x low on tables of short strings.
+- Estimates are limited to `limits.max_concurrent_queries` at a time.
+- `stoplog serve` prints the startup check's warnings to stderr.
+
 ## [0.1.0a3] - 2026-12-23
 
 Third pre-release, about cost estimates. **Upgrade if you use StarRocks, Trino, Dremio or Databricks:** 0.1.0a2 could price some of their queries below what the warehouse reads, so a query could pass a cost cap it should have hit. Databricks, Dremio, StarRocks and MySQL estimates are also much closer for many filtered queries. No policy change is needed: existing policy files load as they are, and the new settings have defaults.

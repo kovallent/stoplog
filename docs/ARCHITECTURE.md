@@ -19,7 +19,7 @@ CLI        ─▶ cli.py ────────┼─▶ engine.Guard.run()
 ## Decisions and their order
 
 1. Any static finding (statement type, opaque statement, parse error, table/column/function rule, cartesian join, required filter, non-literal LIMIT) blocks.
-2. An `approval_id` that is not approved, expired, already used, or bound to other SQL or another agent blocks.
+2. An `approval_id` that is not approved, expired, already used, or bound to other SQL, another agent or another warehouse connection blocks.
 3. A dry-run error, a missing estimate while any cost rule is on, or an estimate below `min_accuracy` blocks. A warehouse-reported statement type other than SELECT blocks a read-only query.
 4. Estimate above `max_usd` or `max_bytes` blocks, approval or not.
 5. Estimate above `approval_usd` or `approval_bytes`, or an allowlisted write, holds. If the budget would refuse the query anyway, it blocks instead, so nobody is asked to approve something that cannot run.
@@ -43,7 +43,7 @@ The agent id is set by the operator (`--agent` / `STOPLOG_AGENT_ID`), never by t
 
 ## State
 
-- Budgets: in memory, plus `budgets.state_file` (JSON) for per-agent spend across restarts. A corrupt state file stops startup rather than resetting budgets.
+- Budgets: in memory, plus `budgets.state_file` (JSON) for per-agent spend across restarts and across processes (each reservation locks and rereads the file). A corrupt state file stops startup rather than resetting budgets.
 - Approvals: one JSON file per request under `approvals.store_dir`.
 - Audit: append-only JSONL, one `decision` and one `result` record per executed query, one `query` record per blocked or held query, plus records for schema tools.
 

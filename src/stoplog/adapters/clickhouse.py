@@ -88,6 +88,8 @@ WRITE_GRANTS = (
     "TABLE ENGINE",
 )
 _ESTIMATE_CACHE = 256
+#: Column types that can hold many strings in one row.
+NESTED_STRINGS = re.compile(r"^(Array|Map|Tuple|Nested|Variant|Dynamic|JSON|Object)\b.*(String|Dynamic|JSON|Object|$)")
 ROW_CAP_SLACK = 100_000
 
 
@@ -105,6 +107,56 @@ def _grant_problems(lines: list[str]) -> list[str]:
             if p in WRITE_GRANTS or any(p.startswith(w + " ") for w in ("CREATE", "DROP", "ALTER", "SYSTEM", "KILL")):
                 problems.append(f"{p} on {target}")
     return problems
+
+
+def expression_reads(sql: str) -> tuple[bool, list[tuple[str, str]]]:
+    """Whether `sql` has a subquery outside FROM (a scalar subquery, ``IN (SELECT ...)``,
+    ``IN table``, ``EXISTS``), and every table it reads as (database or "", name), once
+    per read: a CTE's tables are repeated for each use, as ClickHouse runs it.
+
+    ClickHouse runs such subqueries while it analyses a query, so even ``EXPLAIN`` reads
+    their tables in full, and ``EXPLAIN ESTIMATE`` does not count them."""
+    import sqlglot
+    from sqlglot import exp
+
+    tree = sqlglot.parse_one(sql, read="clickhouse")
+    queries = (exp.Select, exp.SetOperation)
+    found = False
+    for q in tree.find_all(*queries):
+        parent = q.parent
+        while isinstance(parent, (exp.Subquery, exp.SetOperation)):
+            parent = parent.parent
+        if parent is None or isinstance(parent, (exp.From, exp.Join)):
+            continue
+        if isinstance(parent, exp.CTE) and not parent.args.get("scalar"):
+            continue
+        found = True
+
+    ctes = {c.alias: c for c in tree.find_all(exp.CTE)}
+    tables = [t for t in tree.find_all(exp.Table) if isinstance(t.this, exp.Identifier)]
+    named: list[tuple[Any, tuple[str, str]]] = [(t, (t.db, t.name)) for t in tables]
+    for node in tree.find_all(exp.In):
+        right = node.args.get("field") or (node.expressions[0] if len(node.expressions) == 1 else None)
+        if isinstance(right, exp.Column) and isinstance(right.this, exp.Identifier):
+            found = True
+            named.append((node, (right.table, right.name)))
+
+    uses: dict[str, int] = {}
+
+    def times(node: Any) -> int:
+        n = 1
+        cte = node.find_ancestor(exp.CTE)
+        while cte is not None:
+            name = cte.alias
+            if name not in uses:
+                uses[name] = 1  # a CTE that names itself does not recurse here
+                uses[name] = max(1, sum(times(t) for t in tables if not t.db and t.name == name))
+            n *= uses[name]
+            cte = cte.find_ancestor(exp.CTE)
+        return n
+
+    reads = [ref for node, ref in named if ref[0] or ref[1] not in ctes for _ in range(min(times(node), 1000))]
+    return found, reads
 
 
 class ClickHouseAdapter(Adapter):
@@ -198,18 +250,117 @@ class ClickHouseAdapter(Adapter):
         return sorted({(t.db or self.conf.database, t.name) for t in a.tables if not t.is_function and not t.is_path})
 
     def _uncompressed_bytes(self, tables: list[tuple[str, str]]) -> dict[tuple[str, str], int]:
+        """What a full read of each table counts in ``read_bytes``: its uncompressed size,
+        plus string offsets. In memory a string takes 8 bytes for its end, where the disk
+        format takes 1 or more for its length (live: a table of short strings read 1.97x
+        its uncompressed size)."""
         if not tables:
             return {}
         _, rows = self._query(
-            # Not system.columns (compact parts track no per-column sizes) and not
-            # system.parts (needs its own grant): system.tables, visible with SELECT.
-            "SELECT database, name, toInt64(ifNull(total_bytes_uncompressed, 0)) FROM system.tables "
-            "WHERE (database, name) IN {t:Array(Tuple(String, String))}",
+            # Not system.columns for the size (compact parts track no per-column sizes) and
+            # not system.parts (needs its own grant): system.tables, visible with SELECT.
+            "SELECT database, name, toInt64(ifNull(total_bytes_uncompressed, 0)), toInt64(ifNull(total_rows, 0)) "
+            "FROM system.tables WHERE (database, name) IN {t:Array(Tuple(String, String))}",
             {"t": tables},
         )
-        return {(d, n): int(b) for d, n, b in rows}
+        _, cols = self._query(
+            "SELECT database, table, type, toInt64(data_uncompressed_bytes) FROM system.columns "
+            "WHERE (database, table) IN {t:Array(Tuple(String, String))}",
+            {"t": tables},
+        )
+        types: dict[tuple[str, str], list[tuple[str, int]]] = {}
+        for d, n, typ, size in cols:
+            types.setdefault((d, n), []).append((str(typ), int(size)))
+        out = {}
+        for d, n, raw, nrows in rows:
+            mine = types.get((d, n), [])
+            strings = sum(t in ("String", "Nullable(String)") for t, _ in mine)
+            extra = 8 * strings * int(nrows)
+            nested = [size for t, size in mine if NESTED_STRINGS.search(t)]
+            if nested:
+                # Any number of strings per row, each at least 1 byte on disk.
+                known = all(size > 0 for _, size in mine)
+                extra += 7 * (sum(nested) if known else int(raw))
+            out[(d, n)] = int(raw) + extra
+        return out
+
+    def _whole_table_reads(self, sql: str) -> dict[tuple[str, str], tuple[int, int]] | None:
+        """For a query whose subqueries ClickHouse would run during ``EXPLAIN``: the rows and
+        bytes of every table it reads, in full, once per read. None for any other query.
+        Views are followed through their definitions. Raises ValueError when a table has
+        no known size."""
+        found, reads = expression_reads(sql)
+        sized: dict[tuple[str, str], tuple[int, int]] = {}
+        pending = [((db or self.conf.database, name), 0) for db, name in reads]
+        cache: dict[tuple[str, str], tuple] = {}
+        full: dict[tuple[str, str], tuple[int, int]] = {}
+        while pending:
+            key, depth = pending.pop()
+            if depth > 10 or len(sized) > 500:
+                raise ValueError("views nested too deeply to size (fail-closed)")
+            if key not in cache:
+                _, rows = self._query(
+                    "SELECT engine, total_rows, toInt64(ifNull(total_bytes, 0)), as_select FROM system.tables "
+                    "WHERE database = {d:String} AND name = {n:String}",
+                    {"d": key[0], "n": key[1]},
+                )
+                cache[key] = rows[0] if rows else ()
+            if not cache[key]:
+                continue  # an array column after IN; an unknown table fails in the query itself
+            engine, nrows, stored, definition = cache[key]
+            if engine == "View":
+                if not definition:
+                    raise ValueError(f"the definition of view {key[0]}.{key[1]} is not readable (fail-closed)")
+                inner_found, inner = expression_reads(str(definition))
+                found = found or inner_found
+                pending += [((db or key[0], name), depth + 1) for db, name in inner]
+                continue
+            if not str(engine).endswith("MergeTree") or nrows is None:
+                if found:
+                    raise ValueError(f"cannot size {key[0]}.{key[1]} (engine {engine}) read by a subquery")
+                sized.setdefault(key, (0, 0))  # left to EXPLAIN ESTIMATE's own checks
+                continue
+            have = sized.get(key, (0, 0))
+            sized[key] = (have[0] + int(nrows), have[1] + int(stored))
+            full[key] = (int(nrows), int(stored))
+        if not found:
+            return None
+        raw = self._uncompressed_bytes(sorted(full))
+        for key, (nrows, stored) in full.items():
+            reads_of = sized[key][0] // nrows if nrows else 1
+            sized[key] = (sized[key][0], reads_of * max(stored, raw.get(key, 0)))
+        return sized
+
+    def _remember_rows(self, sql: str, nrows: int) -> None:
+        with self._lock:
+            self._estimates[sql] = nrows
+            self._estimates.move_to_end(sql)
+            while len(self._estimates) > _ESTIMATE_CACHE:
+                self._estimates.popitem(last=False)
 
     def estimate(self, sql: str) -> CostEstimate:
+        try:
+            whole = self._whole_table_reads(sql)
+        except Exception as e:
+            return CostEstimate.failed("clickhouse.system_tables", f"{type(e).__name__}: {str(e)[:300]}")
+        if whole is not None:
+            # Never sent to EXPLAIN: that would run the subqueries before any decision.
+            nrows, nbytes = sum(r for r, _ in whole.values()), sum(b for _, b in whole.values())
+            self._remember_rows(sql, nrows)
+            return CostEstimate(
+                bytes=nbytes,
+                usd=bytes_to_usd(nbytes, self.conf.usd_per_tib),
+                accuracy="heuristic",
+                source="clickhouse.system_tables",
+                details={
+                    "rows": nrows,
+                    "scans": [{"table": ".".join(k), "rows": r, "bytes": b} for k, (r, b) in sorted(whole.items())][
+                        :50
+                    ],
+                    "usd_per_tib": self.conf.usd_per_tib,
+                    "note": "The query has a subquery outside FROM, which ClickHouse would run during EXPLAIN, so every table is priced at its full uncompressed size. ClickHouse does not bill per query; USD is a scan-price proxy.",
+                },
+            )
         try:
             _, rows = self._query("EXPLAIN ESTIMATE " + sql)
             tables = self._referenced_tables(sql)
@@ -272,11 +423,7 @@ class ClickHouseAdapter(Adapter):
                 }
             )
 
-        with self._lock:
-            self._estimates[sql] = nrows
-            self._estimates.move_to_end(sql)
-            while len(self._estimates) > _ESTIMATE_CACHE:
-                self._estimates.popitem(last=False)
+        self._remember_rows(sql, nrows)
         return CostEstimate(
             bytes=nbytes,
             usd=bytes_to_usd(nbytes, self.conf.usd_per_tib),
