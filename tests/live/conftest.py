@@ -601,15 +601,30 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
                 "WHERE table_schema = 'stoplog_test' AND table_name = 'orders'"
             )
             avg, data_length, table_rows = (int(v or 0) for v in cur.fetchone())
-            cur.execute("SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read_requests'")
-            before = int(cur.fetchone()[1])
-            cur.execute("FLUSH STATUS")
-            cur.execute(sql)
-            cur.fetchall()
-            cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
-            handler = {k: int(v) for k, v in cur.fetchall()}
-            cur.execute("SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read_requests'")
-            pages = int(cur.fetchone()[1]) - before
+
+            def requests() -> int:
+                cur.execute("SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read_requests'")
+                return int(cur.fetchone()[1])
+
+            # The counter is server-wide, and InnoDB's background work (purge, statistics)
+            # reads pages too: 584,838 in 0.1 s after a large DELETE, with no query running.
+            # So wait until it is quiet, and keep the lower of two runs: noise only adds.
+            runs = []
+            for _ in range(2):
+                deadline = time.monotonic() + 30
+                before = requests()
+                while time.monotonic() < deadline:
+                    time.sleep(0.2)
+                    before, last = requests(), before
+                    if before == last:
+                        break
+                cur.execute("FLUSH STATUS")
+                cur.execute(sql)
+                cur.fetchall()
+                cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
+                handler = {k: int(v) for k, v in cur.fetchall()}
+                runs.append(requests() - before)
+            pages = min(runs)
             ceiling = table_pages(cur, sql)
         finally:
             c.close()
