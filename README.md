@@ -37,7 +37,7 @@ pip install stoplog
 stoplog demo
 ```
 
-Needs Python 3.11 or later. Stoplog is in alpha, so PyPI has pre-releases only (the latest is `0.1.0a3`); a plain `pip install stoplog` installs it. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
+Needs Python 3.11 or later. Stoplog is in alpha, so PyPI has pre-releases only (the latest is `0.1.0a4`); a plain `pip install stoplog` installs it. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
 
 The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
@@ -176,13 +176,15 @@ The self-hosted adapters run in CI against real servers started from [`tests/liv
 
 ## Dangerous-SQL benchmark
 
-`stoplog bench` runs 271 cases: agent failures (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, generative AI calls inside SQL, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL, and per-dialect attacks such as MySQL `/*! */` comments, nested comments that Dremio ends early, ClickHouse `SETTINGS` overrides, Trino pass-through queries, Postgres `query_to_xml`, Oracle `DBMS_XMLGEN` and database links, and T-SQL lock hints) and valid complex queries in every dialect that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](https://github.com/kovallent/stoplog/blob/main/src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
+`stoplog bench` runs 319 cases: agent failures (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, generative AI calls inside SQL, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL, and per-dialect attacks such as MySQL `/*! */` comments, nested comments that Dremio ends early, ClickHouse `SETTINGS` overrides, Trino pass-through queries, Postgres `query_to_xml`, Oracle `DBMS_XMLGEN` and database links, and T-SQL lock hints) and valid complex queries in every dialect that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](https://github.com/kovallent/stoplog/blob/main/src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
 
 The test suite adds about 19,000 generated cases on top of the corpus (`tests/adversarial/`): every attack hidden in every position, spelling and dialect, token-level mutations of each corpus case, seeded random queries with a known answer, and a differential run against a read-only DuckDB database. Live tests also send lexer probes to each real engine to check it reads comments and quotes where the guard does. Each rewrite is checked again on its own (`tests/test_rewrite_safety.py`, about 720 cases in all 12 dialects), and live tests run the original and the rewrite on each real server and compare the rows. CI counts every passing case toward the 10,000-case launch gate and fails on any skip.
 
 ## Recent work
 
-New in the `0.1.0a3` pre-release (2026-12-23); the full list, with what to check when upgrading, is in [`CHANGELOG.md`](https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md).
+New in the `0.1.0a4` pre-release (2026-12-23): **security fixes. Upgrade if you rely on blocked tables or columns.** Earlier versions let some queries read them under another name. The full list, with what to check when upgrading, is in [`CHANGELOG.md`](https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md).
+
+New in `0.1.0a3` (2026-12-23):
 
 - **Estimates that were too low are fixed.** New live probes found StarRocks, Trino, Dremio and Databricks queries priced below what the warehouse read (Trino up to 2.8x, Databricks 3.3x, Dremio 15x, StarRocks 58x). On the same probes, no estimate is now below the engine's own counter.
 - **Filtered queries are priced closer to what they read.** One day of a partitioned Databricks table: 0.76 MB instead of 585 MB (it read 0.75 MB). One day of a Dremio Iceberg table: 71 KB instead of 6.6 MB. StarRocks counts exactly the tablets a query reads, and MySQL and MariaDB can measure an index range.

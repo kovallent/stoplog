@@ -56,6 +56,8 @@ The live suite (`tests/live/test_estimate_accuracy.py`) runs seven query shapes 
 
 ### ClickHouse
 - `EXPLAIN ESTIMATE <sql>` returns, per MergeTree table, the rows in the granules left after primary-key and partition pruning (an upper bound on rows read). Bytes = rows × the table's average uncompressed bytes per row over all columns (`system.tables.total_bytes_uncompressed`; a server too old to have that column fails the estimate), the unit ClickHouse's own `read_bytes` and `max_bytes_to_read` use. (Stored, compressed bytes under-counted `read_bytes` by about 4x.)
+- A query with a subquery outside `FROM` (`(SELECT ...)` in the select list, `IN (SELECT ...)`, `IN table`, `EXISTS`, `WITH (SELECT ...) AS x`) is never sent to `EXPLAIN`, because ClickHouse runs such subqueries while it explains and leaves them out of the estimate. Every table it reads is priced in full, once per read, from `system.tables`.
+- String columns count 8 more bytes per row, and arrays, maps and other nested strings 8 bytes for each byte on disk: in memory, where `read_bytes` is counted, each string has an 8-byte offset.
 - A referenced table whose engine is not MergeTree (or a view over one) has no estimate, and the estimate fails (blocked when cost rules are on).
 - Run-time: `max_execution_time`, and `max_rows_to_read` = estimated rows × 1.2 + 100,000 with `read_overflow_mode = 'throw'`, a real server-side cap (`hard_row_cap`).
 

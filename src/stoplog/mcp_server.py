@@ -17,6 +17,7 @@ import hmac
 import ipaddress
 import json
 import os
+import sys
 import uuid
 from typing import Any
 
@@ -172,8 +173,11 @@ class BearerAuth:
         self._expected = f"Bearer {token}".encode()
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        if scope["type"] == "lifespan":
             return await self.app(scope, receive, send)
+        if scope["type"] != "http":  # WebSockets: Stoplog serves none
+            await send({"type": "websocket.close", "code": 1008})
+            return
         got = b""
         for k, v in scope.get("headers", []):
             if k.lower() == b"authorization":
@@ -238,7 +242,9 @@ def serve(
         http_token(host)  # refuse an unauthenticated public bind before touching the warehouse
     policy = load_policy(policy_path)
     adapter = build_adapter(load_connection(policy_path))
-    adapter.preflight()  # refuses admin roles / write grants before serving anything
+    # Refuses admin roles and write grants before serving anything.
+    for w in adapter.preflight():
+        print(f"stoplog: warning: {w}", file=sys.stderr)  # stdout carries the stdio protocol
     guard = Guard(policy, adapter)
     server = build_server(guard, agent_id=agent_id)
     if transport == "stdio":

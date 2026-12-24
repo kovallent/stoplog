@@ -117,7 +117,7 @@ def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: 
     workdir.mkdir(parents=True)
     db = create_demo_db(workdir / "demo.duckdb")
     policy_path = workdir / "policy.yaml"
-    policy_path.write_text(DEMO_POLICY.format(db=db, scale=DEMO_SCALE, dir=workdir))
+    policy_path.write_text(DEMO_POLICY.format(db=db, scale=DEMO_SCALE, dir=workdir), encoding="utf-8")
 
     policy = load_policy(policy_path)
     conn = load_connection(policy_path)
@@ -164,7 +164,7 @@ def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: 
         show("The agent re-sends the held query with its approval", SCENARIOS[-1][1], approval_id=o.approval_id)
         show("Next query would exceed the $4 session budget", SCENARIOS[-1][1])
 
-    n = sum(1 for _ in open(policy.audit.path))
+    n = sum(1 for _ in open(policy.audit.path, encoding="utf-8"))
     out(f"Audit: {n} JSON records in {policy.audit.path}")
     adapter.close()
     return 0

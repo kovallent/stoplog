@@ -41,6 +41,13 @@ class StatementRules(_Strict):
         return v
 
 
+def _check_parts(patterns, most: int, shape: str) -> None:
+    """A pattern with more parts than a name can have would never match: a silent no-op."""
+    bad = [p for p in patterns if len(p.split(".")) > most or not all(part.strip() for part in p.split("."))]
+    if bad:
+        raise ValueError(f"names have at most {most} parts, {shape}, none empty (got {bad})")
+
+
 class TableRules(_Strict):
     allow: list[str] = Field(default_factory=list)
     block: list[str] = Field(default_factory=list)
@@ -50,6 +57,12 @@ class TableRules(_Strict):
     #: histograms, MariaDB column_stats, ...) are blocked unless this is True: they
     #: leak values of every column the identity can read, blocked tables included.
     allow_catalog_statistics: bool = False
+
+    @field_validator("allow", "block", "required_filters")
+    @classmethod
+    def _at_most_three_parts(cls, v):
+        _check_parts(v, 3, "database.schema.table")
+        return v
 
 
 class ColumnRules(_Strict):
@@ -61,6 +74,7 @@ class ColumnRules(_Strict):
         bad = [c for c in v if "." not in c]
         if bad:
             raise ValueError(f"column rules must be 'table.column' (got {bad})")
+        _check_parts(v, 4, "database.schema.table.column")
         return v
 
 
@@ -103,18 +117,49 @@ DEFAULT_FUNCTION_BLOCK = [
     "pg_import_*",
     "pg_export_snapshot",
     "pg_log_backend_memory_contexts",
+    # Postgres: run a query given as a string (built in, tablefunc, xml2, pgRouting), so
+    # they can read any table the identity can
+    "ts_stat",
+    "ts_rewrite",
+    "crosstab*",
+    "connectby",
+    "xpath_table",
+    "pgr_*",
+    # Postgres extensions that reach the network or schedule work (pgsql-http, pg_net,
+    # pg_cron, and the AWS extensions on RDS and Aurora)
+    "http",
+    "http_*",
+    "net.http_*",
+    "cron.*",
+    "aws_lambda.*",
+    "aws_s3.*",
+    "aws_commons.*",
     # ClickHouse: per-row sleeps and the scalar file() reader
     "sleepeachrow",
     "file",
+    "catboostevaluate",
+    # StarRocks: plan, profile and storage inspection of a query or table given as a string
+    "get_query_dump*",
+    "get_query_profile",
+    "inspect_*",
+    "lookup_string",
     # MySQL / MariaDB: named locks and common command-execution UDFs
     "get_lock",
     "release_lock",
     "release_all_locks",
+    "master_pos_wait",
+    "source_pos_wait",
+    "wait_for_executed_gtid_set",
+    "master_gtid_wait",
     "sys_exec",
     "sys_eval",
     # Snowflake system functions (SYSTEM$CANCEL_ALL_QUERIES, SYSTEM$WAIT, ...)
     "system$*",
     "get_ddl",
+    # Snowflake: links to staged files that work outside the warehouse
+    "get_presigned_url",
+    "build_scoped_file_url",
+    "build_stage_file_url",
     # Oracle packages, matched on the qualified name (DBMS_XMLGEN.GETXML runs a query
     # hidden in a string; UTL_HTTP and the URI types reach the network; DBMS_LOCK and
     # DBMS_SESSION sleep), and XQuery, whose fn:collection("oradb:/...") reads tables
@@ -160,7 +205,6 @@ DEFAULT_FUNCTION_BLOCK = [
     "*.obj.*",
     "cortex.*",
     "*.cortex.*",
-    "http_request",
     # Databricks: secret()/try_secret() read secret-scope values (the output redaction
     # matches the whole value, so substring() or hashing leaks it); reflect(),
     # try_reflect() and java_method() call JVM methods.
@@ -305,13 +349,36 @@ class PolicyError(ValueError):
     pass
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """YAML keeps the last of two equal keys, so a second ``tables:`` section would
+    silently drop the rules in the first one. Refuse the file instead."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node, deep=True)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key!r}; the earlier one would be ignored", key_node.start_mark
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def load_yaml(path: str | Path):
+    """The policy file's YAML, refusing duplicate keys."""
+    return yaml.load(Path(path).read_text(encoding="utf-8-sig"), Loader=_UniqueKeyLoader)  # noqa: S506  # a SafeLoader
+
+
 def load_policy(path: str | Path | None) -> Policy:
     """Load and validate a policy. Any problem raises PolicyError (never a partial policy)."""
     if path is None:
         return Policy()
     p = Path(path)
     try:
-        raw = yaml.safe_load(p.read_text()) or {}
+        raw = load_yaml(p) or {}
     except (OSError, yaml.YAMLError) as e:
         raise PolicyError(f"cannot read policy {p}: {e}") from e
     if not isinstance(raw, dict):

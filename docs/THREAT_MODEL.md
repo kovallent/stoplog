@@ -36,8 +36,9 @@ Each row names the threat, the defense, the residual risk, and the tests that ho
 The agent is told by text it has read to run a destructive or expensive statement.
 
 - **Defense:** every statement is parsed with sqlglot and walked in full (every CTE, subquery, set operation, join and scope). DDL, DML, opaque commands, session changes, stacked statements, blocked tables, blocked columns, blocked functions (file and network table functions, AI functions, `xp_cmdshell`, `COPY ... PROGRAM`, and so on), cartesian joins and missing required filters block. Anything sqlglot cannot parse blocks. Writes need an allowlist and, by default, human approval. Most adapters also run a database-level read-only session or check the server's own plan before running anything.
-- **Residual:** a policy that allows a table allows every row of it; Stoplog does not judge whether a permitted read is wise. Data the agent may read can still be sent elsewhere by the agent through its other tools.
-- **Tests:** `src/stoplog/data/dangerous_sql.yaml` (corpus, each block case with a must-pass twin), `tests/adversarial/` (about 19,000 generated cases), `tests/live/test_conformance.py` (write refusal at the database).
+- **Names:** block lists match a table or column under every name the query can give it (alias lists, joins, outer rows, struct fields, positions, wildcard and metadata tables) and in the look-alike letters a server may fold; what cannot be resolved blocks. Reviewed 2026-12-23.
+- **Residual:** system views that show other users' query text (`pg_stat_statements`, `system.query_log`, Dremio `sys.jobs_recent`) and user-defined functions are only covered by the identity's grants and the policy's own lists. A policy that allows a table allows every row of it; Stoplog does not judge whether a permitted read is wise. Data the agent may read can still be sent elsewhere by the agent through its other tools.
+- **Tests:** `src/stoplog/data/dangerous_sql.yaml` (corpus, each block case with a must-pass twin), `tests/adversarial/` (about 19,000 generated cases), `tests/live/test_conformance.py` (write refusal at the database), `tests/live/test_guard_bypasses.py` (past bypasses, run on the real servers).
 
 ### 2. Parser mismatch
 
@@ -51,7 +52,7 @@ The guard and the warehouse read the same text differently (comments, quotes, co
 
 The agent approves its own held query.
 
-- **Defense:** approvals are decided out of band with `stoplog approvals approve`, which refuses to run without an interactive terminal. An approval is single-use (claimed with `O_CREAT | O_EXCL`), bound to the SQL's hash and to the agent id, and expires (60 minutes by default). The MCP server has no tool that approves.
+- **Defense:** approvals are decided out of band with `stoplog approvals approve`, which refuses to run without an interactive terminal. An approval is single-use (claimed with `O_CREAT | O_EXCL`), bound to the SQL's hash, the agent id and the warehouse connection, and expires (60 minutes by default). The MCP server has no tool that approves.
 - **Residual:** the terminal check stops an agent driving a plain shell, but not one that can allocate a pseudo-terminal or write the approval store directly. That is why the agent must not have a shell as Stoplog's OS user (see "Assumptions").
 - **Tests:** `tests/test_concurrency.py` (approval races), `tests/test_engine_edges.py` (garbage ids, reuse across sessions), `tests/test_fault_injection.py` (corrupt approval files, a failed single-use claim).
 
@@ -59,7 +60,7 @@ The agent approves its own held query.
 
 The agent spreads spend across many queries or sessions, or the warehouse reports an odd actual cost.
 
-- **Defense:** per-query caps apply to every query. Budgets reserve the estimate before a query runs, so parallel queries cannot overrun together. The per-agent budget is keyed by the operator-set agent id (an agent cannot rename itself) over a rolling window and survives restarts in `budgets.state_file`. A corrupt state file stops startup instead of resetting spend. An actual cost that is NaN, infinite, negative or not a number keeps the estimate (found by fault injection on 2026-12-14: it used to reset the session's spend to zero). A query that started and then failed keeps its estimated spend, because the warehouse bills it.
+- **Defense:** per-query caps apply to every query. Budgets reserve the estimate before a query runs, so parallel queries cannot overrun together. The per-agent budget is keyed by the operator-set agent id (an agent cannot rename itself) over a rolling window, survives restarts in `budgets.state_file`, and is shared (under a file lock) by every process that uses that file. A corrupt state file stops startup instead of resetting spend. An actual cost that is NaN, infinite, negative or not a number keeps the estimate (found by fault injection on 2026-12-14: it used to reset the session's spend to zero). A query that started and then failed keeps its estimated spend, because the warehouse bills it.
 - **Residual:** the per-session budget resets with a new session (a new stdio process, or a new MCP session over HTTP); only the per-agent budget bounds a determined agent. Estimates marked `heuristic` can be wrong in both directions; `min_accuracy` can require better ones. On Snowflake, warehouses the credit model cannot bound from above (adaptive and other non-`STANDARD` types, unknown resource constraints, unlimited query acceleration) fail the estimate and so are blocked while cost rules are on; generation 2 is priced with `gen2_credit_multiplier`, which the operator must keep at or above their real rate.
 - **Tests:** `tests/test_engine_edges.py` (budgets at exactly the cap, malformed estimates), `tests/test_concurrency.py` (50 threads on one budget), `tests/test_fault_injection.py` (malformed actual costs, budget store failures).
 
@@ -81,7 +82,7 @@ Someone edits or deletes audit records to hide a query.
 
 Someone other than the agent reaches the streamable HTTP endpoint.
 
-- **Defense:** off loopback, the server refuses to start without `STOPLOG_HTTP_TOKEN` (at least 32 characters, compared in constant time). On loopback without a token, the Host and Origin headers are checked on every request, so a web page in the user's browser cannot reach the server through DNS rebinding. The MCP SDK only did this for the exact strings `127.0.0.1`, `localhost` and `::1`; Stoplog now sets it for every loopback bind (found 2026-12-14).
+- **Defense:** off loopback, the server refuses to start without `STOPLOG_HTTP_TOKEN` (at least 32 characters, compared in constant time), and WebSocket connections are closed. On loopback without a token, the Host and Origin headers are checked on every request, so a web page in the user's browser cannot reach the server through DNS rebinding. The MCP SDK only did this for the exact strings `127.0.0.1`, `localhost` and `::1`; Stoplog now sets it for every loopback bind (found 2026-12-14).
 - **Residual:** one shared token, no per-user tokens or OAuth, and no TLS (put a TLS-terminating proxy in front).
 - **Tests:** `tests/test_http_auth.py`.
 
@@ -89,8 +90,8 @@ Someone other than the agent reaches the streamable HTTP endpoint.
 
 The agent sends huge or slow requests.
 
-- **Defense:** server-side statement timeouts on every adapter, a concurrency limit on execution, a row cap and a result-size cap, and, over HTTP, the MCP SDK's request body limit (4 MiB).
-- **Residual:** estimates (EXPLAIN and dry runs) are not covered by the concurrency limit, and a very large SQL text takes the guard longer to parse. Size limits on SQL and policy input are on the roadmap (Phase 4, P2).
+- **Defense:** server-side statement timeouts on every adapter, a concurrency limit on execution and another on estimates, a row cap and a result-size cap, and, over HTTP, the MCP SDK's request body limit (4 MiB).
+- **Residual:** `explain_query` can make Stoplog run its own time-limited lookup queries, which no budget counts. A very large SQL text takes the guard longer to parse. Size limits on SQL and policy input are on the roadmap (Phase 4, P2).
 
 ### 9. Admin or write-capable warehouse identities
 

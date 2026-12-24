@@ -53,6 +53,9 @@ class ApprovalRequest:
     decided_at: float | None = None
     note: str | None = None
     tables: list[str] = field(default_factory=list)
+    #: The warehouse the query was held for (``Adapter.target``). An approval is only
+    #: good there, even when several servers share one approval store.
+    target: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -117,13 +120,21 @@ class ApprovalStore:
         p = self._path(approval_id)
         if not p.exists():
             raise ApprovalError(f"approval {approval_id} not found")
-        req = ApprovalRequest(**json.loads(_retry_sharing(p.read_text)))
+        req = ApprovalRequest(**json.loads(_retry_sharing(lambda p=p: p.read_text(encoding="utf-8"))))
         if self._used_marker(approval_id).exists():
             req.status = "used"
         return req
 
     def create(
-        self, *, sql: str, agent_id: str, session_id: str, reasons: list[dict], estimate: dict, tables: list[str]
+        self,
+        *,
+        sql: str,
+        agent_id: str,
+        session_id: str,
+        reasons: list[dict],
+        estimate: dict,
+        tables: list[str],
+        target: str = "",
     ) -> ApprovalRequest:
         now = self._clock()
         req = ApprovalRequest(
@@ -137,6 +148,7 @@ class ApprovalStore:
             created_at=now,
             expires_at=now + self.rules.ttl_minutes * 60,
             tables=tables,
+            target=target,
         )
         self._write(req)
         return req
@@ -147,7 +159,7 @@ class ApprovalStore:
         out = []
         for p in sorted(self.dir.glob("*.json")):
             try:
-                r = ApprovalRequest(**json.loads(_retry_sharing(p.read_text)))
+                r = ApprovalRequest(**json.loads(_retry_sharing(lambda p=p: p.read_text(encoding="utf-8"))))
             except (ValueError, TypeError):
                 continue
             if p.with_suffix(".used").exists():
@@ -171,7 +183,9 @@ class ApprovalStore:
         self._write(req)
         return req
 
-    def consume(self, approval_id: str, *, sql: str, agent_id: str, mark_used: bool = True) -> ApprovalRequest:
+    def consume(
+        self, approval_id: str, *, sql: str, agent_id: str, target: str = "", mark_used: bool = True
+    ) -> ApprovalRequest:
         """Validate an approval and (by default) mark it used. Raises ApprovalError on any mismatch."""
         req = self.get(approval_id)
         if req.status == "pending":
@@ -184,6 +198,8 @@ class ApprovalStore:
             raise ApprovalError("SQL differs from the approved SQL; re-submit for a new approval")
         if req.agent_id != agent_id:
             raise ApprovalError("approval belongs to a different agent")
+        if req.target != target:
+            raise ApprovalError("approval was given for a different warehouse connection")
         if mark_used:
             if not self._claim(approval_id):
                 raise ApprovalError(f"approval {approval_id} is used")

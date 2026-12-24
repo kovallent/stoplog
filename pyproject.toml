@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stoplog"
-version = "0.1.0a3"
+version = "0.1.0a4"
 description = "A fail-closed MCP gateway that puts deterministic cost and safety guardrails between AI agents and data warehouses."
 readme = "README.md"
 license = "Apache-2.0"
