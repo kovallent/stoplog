@@ -60,9 +60,9 @@ The agent approves its own held query.
 
 The agent spreads spend across many queries or sessions, or the warehouse reports an odd actual cost.
 
-- **Defense:** per-query caps apply to every query. Budgets reserve the estimate before a query runs, so parallel queries cannot overrun together. The per-agent budget is keyed by the operator-set agent id (an agent cannot rename itself) over a rolling window, survives restarts in `budgets.state_file`, and is shared (under a file lock) by every process that uses that file. A corrupt state file stops startup instead of resetting spend. An actual cost that is NaN, infinite, negative or not a number keeps the estimate (found by fault injection on 2026-12-14: it used to reset the session's spend to zero). A query that started and then failed keeps its estimated spend, because the warehouse bills it.
+- **Defense:** per-query caps apply to every query. Budgets reserve the estimate before a query runs, so parallel queries cannot overrun together. The per-agent budget is keyed by the operator-set agent id (an agent cannot rename itself) over a rolling window, survives restarts in `budgets.state_file`, and is shared (under a file lock) by every process that uses that file. A corrupt state file stops startup instead of resetting spend. An actual cost that is NaN, infinite, negative or not a number keeps the estimate (found by fault injection on 2026-12-14: it used to reset the session's spend to zero). A query that started and then failed keeps its estimated spend, because the warehouse bills it. The lookups Stoplog runs to price a query are charged too, and none starts without budget for it.
 - **Residual:** the per-session budget resets with a new session (a new stdio process, or a new MCP session over HTTP); only the per-agent budget bounds a determined agent. Estimates marked `heuristic` can be wrong in both directions; `min_accuracy` can require better ones. On Snowflake, warehouses the credit model cannot bound from above (adaptive and other non-`STANDARD` types, unknown resource constraints, unlimited query acceleration) fail the estimate and so are blocked while cost rules are on; generation 2 is priced with `gen2_credit_multiplier`, which the operator must keep at or above their real rate.
-- **Tests:** `tests/test_engine_edges.py` (budgets at exactly the cap, malformed estimates), `tests/test_concurrency.py` (50 threads on one budget), `tests/test_fault_injection.py` (malformed actual costs, budget store failures).
+- **Tests:** `tests/test_engine_edges.py` (budgets at exactly the cap, malformed estimates), `tests/test_concurrency.py` (50 threads on one budget), `tests/test_lookup_budget.py` (lookups), `tests/test_fault_injection.py` (malformed actual costs, budget store failures).
 
 ### 5. Faults on the governed path (fail-open by accident)
 
@@ -91,7 +91,7 @@ Someone other than the agent reaches the streamable HTTP endpoint.
 The agent sends huge or slow requests.
 
 - **Defense:** server-side statement timeouts on every adapter, a concurrency limit on execution and another on estimates, a row cap and a result-size cap, and, over HTTP, the MCP SDK's request body limit (4 MiB).
-- **Residual:** `explain_query` can make Stoplog run its own time-limited lookup queries, which no budget counts. A very large SQL text takes the guard longer to parse. Size limits on SQL and policy input are on the roadmap (Phase 4, P2).
+- **Residual:** `EXPLAIN` and metadata queries are not charged to budgets (the lookups that price a query are, also from `explain_query`). A very large SQL text takes the guard longer to parse. Size limits on SQL and policy input are on the roadmap (Phase 4, P2).
 
 ### 9. Admin or write-capable warehouse identities
 

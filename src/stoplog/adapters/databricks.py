@@ -40,12 +40,13 @@ import json
 import math
 import re
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
 from ..cost import CostEstimate, dbu_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
-from .lookups import constant_conditions
+from .lookups import charged, constant_conditions
 
 _UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4, "PiB": 1024**5, "EiB": 1024**6}
 _SIZE = re.compile(r"sizeInBytes=([0-9.]+(?:E[+-]?[0-9]+)?)\s*(B|KiB|MiB|GiB|TiB|PiB|EiB)?")
@@ -516,22 +517,35 @@ class DatabricksAdapter(Adapter):
             f"GROUP BY _metadata.file_path) AS f"
         )
 
+    def _seconds_usd(self, seconds: float) -> float:
+        return self.conf.dbu_per_hour * seconds / 3600 * self.conf.dbu_usd
+
     def _run_lookup(self, sql: str) -> tuple[int, int, int]:
+        limit = int(self.conf.lookup_timeout_seconds)
         cur = self._conn().cursor()
         try:
-            cur.execute(f"SET STATEMENT_TIMEOUT = {int(self.conf.lookup_timeout_seconds)}")
+            cur.execute(f"SET STATEMENT_TIMEOUT = {limit}")
             try:
-                cur.execute(sql)
-                files, size, footers = cur.fetchall()[0]
+                with charged(self._seconds_usd(limit)) as charge:
+                    started = time.monotonic()
+                    try:
+                        cur.execute(sql)
+                        files, size, footers = cur.fetchall()[0]
+                    finally:
+                        # At least 1 second, like a query. Time past the limit was spent
+                        # waiting for the warehouse, not running.
+                        charge.usd = self._seconds_usd(min(limit, max(1.0, time.monotonic() - started)))
             finally:
                 cur.execute("RESET STATEMENT_TIMEOUT")
         finally:
             cur.close()
         return int(files), int(size), math.ceil(footers)
 
-    def _partition_bounds(self, sql: str, tables: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    def _partition_bounds(
+        self, sql: str, tables: dict[str, dict[str, Any]], max_lookups: int
+    ) -> dict[str, list[dict[str, Any]]]:
         """For each table, the scans of it whose partition filters could be measured: the
-        files left and the most the scan reads of them.
+        files left and the most the scan reads of them. Runs at most `max_lookups` lookups.
 
         The proof is in the warehouse's own plans. A lookup whose partition filters are
         all among the scan's keeps every file the scan keeps, and with no other filter in
@@ -571,7 +585,7 @@ class DatabricksAdapter(Adapter):
                         conditions = []
                 if conditions:
                     lookup = self._lookup_sql(detail, conditions)
-                    if lookup not in measured and lookups < MAX_LOOKUPS:
+                    if lookup not in measured and lookups < max_lookups:
                         lookups += 1
                         files, size, footers = self._run_lookup(lookup)
                         measured[lookup] = {
@@ -631,15 +645,22 @@ class DatabricksAdapter(Adapter):
         # A view in the query may read one of the same tables at another version.
         no_views = set(named) <= {n for n, _ in leaves}
         current = {n for n, versions in named.items() if versions == {""} and no_views}
+        # An older version has no size without its lookup, so those come out of the limit
+        # first, and a query that needs more of them than it allows gets no estimate.
+        needed = sum(len(named.get(n, set()) - {""}) for n in found if n not in current)
+        if needed > MAX_LOOKUPS:
+            raise AdapterError(
+                f"the query reads {needed} older table versions, and at most {MAX_LOOKUPS} are looked up per query"
+            )
         measured: dict[str, list[dict[str, Any]]] = {}
-        if self.conf.lookup_timeout_seconds > 0:
+        if self.conf.lookup_timeout_seconds > 0 and needed < MAX_LOOKUPS:
             big = {
                 n: d
                 for n, d in found.items()
                 if n in current and d["partitions"] and d["size"] >= self.conf.lookup_min_bytes
             }
             try:
-                measured = self._partition_bounds(sql, big)
+                measured = self._partition_bounds(sql, big, MAX_LOOKUPS - needed)
             except Exception:
                 measured = {}  # timed out or unclear: the full size stays
         sizes = [size for n, size in leaves if n not in found]

@@ -4,6 +4,12 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Changed
+- Budgets now count the lookups Stoplog runs to price a query, on every warehouse that runs them. Before, they were free, also to an agent with no budget left. Databricks: the time each one runs, at `dbu_per_hour` and `dbu_usd`. MySQL, MariaDB and Dremio: the data each one reads, at `usd_per_tib`. They stay counted when the query is only explained, held or blocked, so agents reach their budgets a little sooner. A lookup the budget cannot cover does not start: the query keeps its full-size price, or has none where the lookup is needed (Dremio text, older Databricks versions). The response and the audit record show them under `lookups`.
+
+### Fixed
+- Databricks: the limit of 4 lookups per estimate now covers tables read at an older version (`VERSION AS OF`, `TIMESTAMP AS OF`), which ran one lookup each without a limit. A query that reads more than 4 older table versions has no estimate, so it is blocked while cost rules, budgets or routing are on.
+
 ## [0.1.0a4] - 2026-12-23
 
 Fourth pre-release: fixes from an internal security review of the guard, policies, budgets and approvals. **Upgrade if you rely on blocked tables or columns, or use ClickHouse:** in 0.1.0a3 and earlier, some queries could read a blocked column or table.

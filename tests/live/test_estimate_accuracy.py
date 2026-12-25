@@ -104,7 +104,36 @@ def test_dremio_text_is_measured_or_has_no_estimate(dremio_engine):
     assert dremio_engine.make("ro", text_bytes=500).estimate(text).bytes >= full.bytes
 
 
+def _lookup_charge(adapter, sql: str) -> tuple[int, float]:
+    from stoplog.adapters.lookups import metered
+    from stoplog.budget import BudgetTracker, LookupMeter
+    from stoplog.policy import BudgetRules
+
+    meter = LookupMeter(BudgetTracker(BudgetRules(state_file=None)), "agent", "session")
+    with metered(meter):
+        assert adapter.estimate(sql).ok
+    return meter.count, meter.usd
+
+
+def test_dremio_text_lookups_are_charged_once_per_table_version(dremio_engine):
+    adapter = dremio_engine.make("ro")
+    full = adapter.estimate("SELECT * FROM lake.stoplog_text")
+    count, usd = _lookup_charge(dremio_engine.make("ro"), "SELECT * FROM lake.stoplog_text")
+    assert count == 1 and full.usd / 2 < usd <= full.usd
+    assert _lookup_charge(adapter, "SELECT * FROM lake.stoplog_text") == (0, 0.0)  # remembered
+
+
 MYSQL_FAMILY = ["mysql", "mariadb"]
+
+
+@pytest.mark.parametrize("engine_name", MYSQL_FAMILY)
+def test_mysql_lookups_are_charged_the_pages_they_read(request, engine_name):
+    engine = request.getfixturevalue(f"{engine_name}_engine")
+    sql = "SELECT * FROM stoplog_test.skewed FORCE INDEX (d) WHERE d = DATE '2026-06-02'"
+    adapter = engine.make("ro", lookup_min_bytes=0, lookup_timeout_seconds=5)
+    full = engine.make("ro", lookup_timeout_seconds=0).estimate(sql)
+    count, usd = _lookup_charge(adapter, sql)
+    assert count == 1 and 0 < usd <= full.usd
 
 
 def _admin_cursor(engine):

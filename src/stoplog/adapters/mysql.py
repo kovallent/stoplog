@@ -33,9 +33,9 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
-from ..cost import CostEstimate, bytes_to_usd
+from ..cost import TIB, CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
-from .lookups import constant_conditions
+from .lookups import charged, constant_conditions
 
 SAFE_PRIVILEGES = {"SELECT", "SHOW VIEW", "SHOW DATABASES", "USAGE"}
 #: Access types that read a whole index or table each time they run.
@@ -587,9 +587,17 @@ class MySQLAdapter(Adapter):
         probe = f"SELECT COUNT(*) FROM {name} AS {_quote(str(t['table_name']))} FORCE INDEX ({index}) WHERE {where}"
         if self._index_ranges(probe).get((alias, key)) != mine:
             return None
-        entries, index_pages = self._count_range(name, index, where, seconds)
         fanout = max(2, page // 2 // (info["pk_bytes"] + 16))
         depth = 1 + max(1, math.ceil(math.log(max(full, 2), fanout)))
+        # Until it is measured, and if it times out, the lookup counts at the planner's guess:
+        # its share of the rows, over the index it reads.
+        rows = float(t.get("rows_examined_per_scan") or t.get("rows") or 0)
+        share = min(1.0, rows / max(1, m["rows"]))
+        expected = depth * page + share * (m["data"] if key == "primary" else m["index"])
+        usd_per_byte = self.conf.usd_per_tib / TIB
+        with charged(expected * usd_per_byte) as charge:
+            entries, index_pages = self._count_range(name, index, where, seconds)
+            charge.usd = min(index_pages, full) * page * usd_per_byte
         rows_pages = 0 if key == "primary" or t.get("using_index") else entries * depth
         # The optimizer also dives into each candidate index at both ends of each range.
         dives = 2 * depth * len(next(iter(mine))) * max(1, len(t.get("possible_keys") or []))

@@ -992,6 +992,48 @@ def test_databricks_older_versions_are_sized_by_their_own_files(version):
         assert not ad.estimate(sql).ok
 
 
+def _versions(n):
+    return "SELECT COUNT(a0.status) FROM " + " CROSS JOIN ".join(f"orders VERSION AS OF {i} a{i}" for i in range(n))
+
+
+def test_databricks_older_versions_count_toward_the_lookup_limit():
+    plans = {"query_plan": _scan_plan(DAY), "lookup_plan": _scan_plan("[]")}
+    ad, conns = _bound_adapter(**plans, leaves=4)
+    e = ad.estimate(_versions(4))
+    assert e.ok and len(_lookups(conns)) == 4, e.error
+    # One more and nothing is looked up: no estimate, so cost rules block the query.
+    ad, conns = _bound_adapter(**plans, leaves=5)
+    e = ad.estimate(_versions(5))
+    assert not e.ok and "5 older table versions" in e.error and not _lookups(conns)
+
+
+@pytest.mark.parametrize("versions, partition_lookups", [(3, 1), (4, 0)])
+def test_databricks_older_versions_and_partition_filters_share_the_lookup_limit(versions, partition_lookups):
+    leaf = "   +- Relation main.sales.{}[d#7] parquet, Statistics(sizeInBytes=12.0 GiB)\n"
+    cost = "== Optimized Logical Plan ==\nJoin Inner, Statistics(sizeInBytes=1.5 GiB)\n"
+    cost += leaf.format("orders") * versions + leaf.format("days") + PHYSICAL
+    ad, conns = db_adapter(
+        {
+            "EXPLAIN COST": (["plan"], [(cost,)]),
+            "DESCRIBE DETAIL": _delta(),
+            "SELECT COUNT(*) AS files": (["f", "b", "o"], [(2, 1_000_000, 524_288)]),
+        },
+        catalog="main",
+        schema="sales",
+    )
+    days = {"table": "main.sales.days", "partition": frozenset({"p"}), "filtered": False}
+    every_file = {"table": "main.sales.orders", "partition": frozenset(), "filtered": False}
+    ad._scans = lambda sql: [
+        every_file if "VERSION AS OF" in sql and sql.startswith("SELECT COUNT(*) AS files") else days
+    ]
+    sql = _versions(versions) + " CROSS JOIN days x WHERE x.d = '2026-03-01'"
+    e = ad.estimate(sql)
+    assert e.ok, e.error
+    looked = _lookups(conns)
+    assert len([q for q in looked if "VERSION AS OF" in q]) == versions
+    assert len([q for q in looked if "`days`" in q]) == partition_lookups
+
+
 def test_databricks_detail_failure_keeps_the_plan_size():
     ad, _ = _bound_adapter(_scan_plan(DAY), detail=(["x"], RuntimeError("denied")))
     assert ad.estimate(ONE_DAY).bytes == 12 * 1024**3

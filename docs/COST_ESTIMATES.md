@@ -2,6 +2,16 @@
 
 Stoplog estimates cost before execution with the warehouse's own planner, then applies deterministic formulas. The query itself never runs to produce an estimate. On MySQL, MariaDB and Databricks, Stoplog may run a small, time-limited lookup first to see how much of a large table the query's filter leaves (an index range, or the files of some partitions; see below). On Dremio, a time-limited lookup adds up the length of the text columns a query reads. `lookup_timeout_seconds: 0` turns it off.
 
+**Lookups count against budgets**, also when the query is then only explained, held or blocked. Each is reserved at its expected cost before it starts, and does not start if the budget cannot cover that. They are not part of the estimate that `cost.*` rules check.
+
+| Warehouse | Charged | If it fails or times out |
+|---|---|---|
+| Databricks | the time it ran (at least 1 s, at most `lookup_timeout_seconds`) at `dbu_per_hour` × `dbu_usd` | the same |
+| MySQL, MariaDB | the index pages it read, at `usd_per_tib` | the planner's share of the index |
+| Dremio | the text it read plus 4 bytes per value, at `usd_per_tib`; free once remembered for that table version | a guess of 64 bytes of text per value |
+
+`EXPLAIN` and metadata queries, on any warehouse, are not charged.
+
 | Tier | Meaning |
 |---|---|
 | `exact` | The warehouse reports the bytes it will bill (BigQuery on-demand, plain tables). |
@@ -36,7 +46,7 @@ Stoplog estimates cost before execution with the warehouse's own planner, then a
 - `EXPLAIN COST <sql>` returns `Statistics(sizeInBytes=…)`. Stoplog takes the tables and leaf relations of the optimized logical plan from it.
 - **A Delta table is priced by its files**, from `DESCRIBE DETAIL`: `sizeInBytes` + 1%, plus 256 KiB for every file and every 32 MiB (at most the file size again). Live, Photon reads the last 256 KiB of each file for its footer and then the columns, so a file smaller than that is read twice over, and a 490 KB file read whole counts 750 KB. Anything that is not Delta keeps the plan's size.
 - **Deletion vectors** (deleted rows not yet purged) add 2 MiB for each file that has one, and for each 32 MiB: live, one file with a vector read 2.09 MB on top of its own size, and a table of 365 small files read 3.3x what its sizes and footers come to. When `DESCRIBE DETAIL` does not report how many files have one, every file of a table that supports deletion vectors is counted. `OPTIMIZE`, or `REORG TABLE … APPLY (PURGE)`, lowers both the reads and the estimate.
-- **Older versions** (`VERSION AS OF`, `TIMESTAMP AS OF`) are sized by looking up that version's own files, since `DESCRIBE DETAIL` has only the current ones. If the lookup is off or fails, there is no estimate. For a view the figure is the larger of the current table and the plan's size; **a view that reads an older version of a table with many deletion vectors can still be under-estimated**.
+- **Older versions** (`VERSION AS OF`, `TIMESTAMP AS OF`) are sized by looking up that version's own files, since `DESCRIBE DETAIL` has only the current ones. If the lookup is off or fails, or the query reads more than 4 older table versions (the limit on lookups per query), there is no estimate. For a view the figure is the larger of the current table and the plan's size; **a view that reads an older version of a table with many deletion vectors can still be under-estimated**.
 - **A partition filter is priced by the files it leaves** on tables of at least `lookup_min_bytes` (default 64 MiB). A lookup limited to `lookup_timeout_seconds` (default 5; 0 turns it off) adds up `_metadata.file_size` under the query's own partition conditions; it reads file footers, no columns. It is used only when the warehouse's plans prove it: the lookup's `PartitionFilters` must all appear in the query's scan of that table, and its plan may hold no other filter. Views, shortened plan text, a timeout or any error keep the whole-table price. Each scan of a self-join needs its own proof. File skipping on other columns (statistics, liquid clustering) is still not credited.
 - Spark reports about 8 EiB when it has no statistics. Stoplog treats that as no estimate (blocked when cost rules are on). Run `ANALYZE TABLE … COMPUTE STATISTICS`.
 - USD = `dbu_per_hour` × max(1 s, bytes / `scan_bytes_per_second`) / 3600 × `dbu_usd`. Set `dbu_per_hour` to your warehouse size (2X-Small serverless: 4).
