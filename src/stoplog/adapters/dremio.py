@@ -11,9 +11,10 @@ Docker; Dremio Enterprise and Dremio Cloud are untested.
   (``table_files``), which touches no data file. The plan does not say how long text is,
   and file sizes do not bound it (text compresses), so its length is added up by a query
   limited to ``lookup_timeout_seconds`` and remembered for that version of the table;
-  when it cannot be measured there is no estimate. Dremio's ``io`` cost is 0 for Iceberg
-  tables, so it is not used. The tier is ``heuristic``; Dremio does not
-  bill per query, so USD is a scan-price proxy.
+  when it cannot be measured there is no estimate. One estimate runs at most
+  ``MAX_LOOKUPS`` of them, and a query that needs more has no estimate either. Dremio's
+  ``io`` cost is 0 for Iceberg tables, so it is not used. The tier is ``heuristic``;
+  Dremio does not bill per query, so USD is a scan-price proxy.
 - Read-only. Dremio has no read-only session, and Dremio OSS has no access control at
   all (``GRANT`` fails: every user can create views and write tables where a source
   allows it). So before anything runs, the server must be able to ``EXPLAIN`` the
@@ -44,6 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from ..cost import TIB, CostEstimate, bytes_to_usd
@@ -84,6 +86,28 @@ MAX_PARTITIONS = 10_000
 #: measured or when that times out, a guess at its length.
 OFFSET_BYTES = 4
 GUESSED_TEXT_BYTES = 64
+#: Lookups one estimate may run, each limited to lookup_timeout_seconds.
+MAX_LOOKUPS = 4
+
+
+class _Lookups:
+    """The lookups of one estimate: at most MAX_LOOKUPS, and the same one only once."""
+
+    def __init__(self) -> None:
+        self._started = 0
+        self._results: dict[str, list[Any]] = {}
+
+    def run(self, sql: str, measure: Callable[[str], list[Any]]) -> list[Any]:
+        if sql not in self._results:
+            if self._started >= MAX_LOOKUPS:
+                raise ValueError(
+                    f"measuring this query's text takes more than {MAX_LOOKUPS} lookups, the limit per query; tables "
+                    "measured so far are remembered until they change, so run it again to measure the rest, read text "
+                    "from fewer tables, or set text_bytes"
+                )
+            self._started += 1  # one that fails or times out counts too
+            self._results[sql] = measure(sql)
+        return self._results[sql]
 
 
 def _fields(row_type: str) -> list[str]:
@@ -334,6 +358,8 @@ class DremioAdapter(Adapter):
         self._full_scan_cache: dict[str, tuple[float, int]] = {}
         #: Bytes of one text column in one version of a table, under one partition filter.
         self._text_cache: dict[tuple[str, str, str, str], int] = {}
+        #: Longest data file path of one version of a table that has delete files.
+        self._path_cache: dict[tuple[str, str], int] = {}
         # The last two folders of the context are the `catalog.db` of an unqualified name,
         # so a rule on `lake.sales.users_pii` or `sales.users_pii` covers it.
         context = list(conf.context or [])
@@ -493,6 +519,12 @@ class DremioAdapter(Adapter):
             self._full_scan_cache.pop(next(iter(self._full_scan_cache)))
         return b
 
+    def _is_current(self, found: dict[str, Any]) -> bool:
+        """Whether the version of its table a scan reads is the current one."""
+        nodes = parse_plan(self._explain(f"SELECT 1 FROM {found['table']}"))
+        current = {_args_field(n["args"], "snapshot=[", "]") for n in nodes if n["op"] == "IcebergManifestList"}
+        return current == {found["snapshot"]}
+
     def pruned_partition_rows(self, nodes: list[dict], scan: dict) -> tuple[int, int] | None:
         """The rows in the data files `scan` can read, and how many files, once Dremio has pruned an Iceberg
         table's identity partitions, or None when that cannot be shown.
@@ -508,10 +540,7 @@ class DremioAdapter(Adapter):
         test, names = compile_partition_filter(text)
         if any(f"`{n}`" in (_args_field(scan["args"], "filters=[", "], columns=") or "") for n in names):
             return None  # Dremio still filters rows on it: pruning alone is not exact
-        # Only the current snapshot's files are listed.
-        now = parse_plan(self._explain(f"SELECT 1 FROM {table}"))
-        current = {_args_field(n["args"], "snapshot=[", "]") for n in now if n["op"] == "IcebergManifestList"}
-        if current != {found["snapshot"]}:
+        if not self._is_current(found):  # only the current snapshot's files are listed
             return None
         _, rows = self._query(
             'SELECT "partition", spec_id, SUM(record_count) AS n, COUNT(*) AS nfiles FROM '
@@ -541,13 +570,21 @@ class DremioAdapter(Adapter):
                 f"text columns could not be measured ({str(e)[:160]}); raise lookup_timeout_seconds or set text_bytes"
             ) from e
 
-    def _delete_path_bytes(self, table: str) -> int:
+    def _delete_path_bytes(self, found: dict[str, Any], lookups: _Lookups) -> int:
         """The longest path of a table's data files. Dremio reads it with every row of a
         table that has delete files."""
-        row = self._measure(f"SELECT MAX(OCTET_LENGTH(file_path)) AS n FROM TABLE(table_files('{table}'))")
-        return int(row[0]) + 16  # a scheme such as file:// may be added
+        key = (found["table"], found["snapshot"])
+        size = self._path_cache.get(key)
+        if size is None:
+            lookup = f"SELECT MAX(OCTET_LENGTH(file_path)) AS n FROM TABLE(table_files('{found['table']}'))"
+            size = int(lookups.run(lookup, self._measure)[0]) + 16  # a scheme such as file:// may be added
+            if self._is_current(found):  # table_files lists the current version, which may have just changed
+                self._path_cache[key] = size
+                while len(self._path_cache) > 4096:
+                    self._path_cache.pop(next(iter(self._path_cache)))
+        return size
 
-    def _text_bytes(self, sql: str, nodes: list[dict], scan: dict, rows: int) -> int:
+    def _text_bytes(self, sql: str, nodes: list[dict], scan: dict, rows: int, lookups: _Lookups) -> int:
         """The bytes of text and binary values `scan` reads, besides their offsets."""
         columns = text_columns(scan)
         if not columns:
@@ -571,12 +608,12 @@ class DremioAdapter(Adapter):
                 raise ValueError(
                     f"{table} has deleted rows still in its files, so its text cannot be measured; run OPTIMIZE TABLE"
                 )
-            total += rows * len(paths) * self._delete_path_bytes(table)
+            total += rows * len(paths) * self._delete_path_bytes(found, lookups)
             return total
         key = (table, found["snapshot"], found["filter"]) if found else None
         missing = [c for c in columns if key is None or (*key, c) not in self._text_cache]
         if missing:
-            sizes = self._measure_text(sql, table, found, missing)
+            sizes = self._measure_text(sql, table, found, missing, lookups)
             if key is None:
                 return total + sum(sizes)
             for c, size in zip(missing, sizes):
@@ -587,7 +624,9 @@ class DremioAdapter(Adapter):
             self._text_cache.pop(next(iter(self._text_cache)))
         return total
 
-    def _measure_text(self, sql: str, table: str, found: dict[str, Any] | None, columns: list[str]) -> list[int]:
+    def _measure_text(
+        self, sql: str, table: str, found: dict[str, Any] | None, columns: list[str], lookups: _Lookups
+    ) -> list[int]:
         """The total length of each column, over the partitions the query reads when the
         lookup's own plan prunes with the same filter, else over the whole table."""
         quoted = ['"' + c.replace('"', '""') + '"' for c in columns]
@@ -604,7 +643,7 @@ class DremioAdapter(Adapter):
                 return None
             return scans[0]
 
-        def measure(candidate: str, scan: dict) -> list[int]:
+        def measure(scan: dict, candidate: str) -> list[int]:
             # Charged at the text it read and an offset for each value; the text is a guess
             # until it is measured, and stays one if that times out.
             usd_per_byte = self.conf.usd_per_tib / TIB
@@ -623,13 +662,13 @@ class DremioAdapter(Adapter):
                 if conditions:
                     pruned = f"{lookup} WHERE {exp.and_(*conditions).sql(dialect='dremio')}"
                     if scan := same_files(pruned, found["filter"]):
-                        return measure(pruned, scan)
+                        return lookups.run(pruned, partial(measure, scan))
             except Exception:
                 pass  # the whole table is measured instead
         scan = same_files(lookup, "")
         if scan is None:
             raise ValueError(f"cannot measure the text of {table} as this query reads it (fail-closed)")
-        return measure(lookup, scan)
+        return lookups.run(lookup, partial(measure, scan))
 
     def estimate(self, sql: str) -> CostEstimate:
         try:
@@ -642,6 +681,7 @@ class DremioAdapter(Adapter):
                 raise ValueError("could not read the plan (fail-closed)")
             total = 0
             scans = []
+            lookups = _Lookups()
             for n in scans_of(nodes):
                 if "filters=" in n["args"]:
                     b = self._full_scan_bytes(n, manifest_of(nodes, n))
@@ -655,7 +695,7 @@ class DremioAdapter(Adapter):
                 if kept is not None:
                     # One more row per file: each batch rounds its validity bitmaps up.
                     b = min(b, sum(kept) * n["width"])
-                text_size = self._text_bytes(sql, nodes, n, math.ceil(b / n["width"]))
+                text_size = self._text_bytes(sql, nodes, n, math.ceil(b / n["width"]), lookups)
                 b = math.ceil((b + text_size) * SCAN_MARGIN) + SCAN_SLACK_BYTES
                 total += b
                 t = re.search(r"table=\[(.+?)\]", n["args"])

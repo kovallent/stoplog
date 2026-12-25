@@ -9,6 +9,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ### Fixed
 - Databricks: the limit of 4 lookups per estimate now covers tables read at an older version (`VERSION AS OF`, `TIMESTAMP AS OF`), which ran one lookup each without a limit. A query that reads more than 4 older table versions has no estimate, so it is blocked while cost rules, budgets or routing are on.
+- Dremio: one estimate now runs at most 4 lookups to measure text. Before, a query ran one for every table it read text from, without a limit. A query that needs more has no estimate, so it is blocked while cost rules, budgets or routing are on. Tables already measured are remembered until they change and do not count, so running the query again measures up to 4 more. Several scans of one table share a lookup where they read the same columns.
 
 ## [0.1.0a4] - 2026-12-23
 

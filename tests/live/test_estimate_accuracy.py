@@ -123,6 +123,29 @@ def test_dremio_text_lookups_are_charged_once_per_table_version(dremio_engine):
     assert _lookup_charge(adapter, "SELECT * FROM lake.stoplog_text") == (0, 0.0)  # remembered
 
 
+def test_dremio_runs_at_most_four_text_lookups_per_query(dremio_engine):
+    adapter = dremio_engine.make("ro")
+    lookups = []
+    measure = adapter._measure
+    adapter._measure = lambda sql: lookups.append(sql) or measure(sql)
+    columns = [
+        ("note", "lake.stoplog_text"),
+        ("note", "lake.stoplog_same"),
+        ("note", "lake.stoplog_mixed"),
+        ("email", "$scratch.customers"),
+        ("ssn", "$scratch.users_pii"),
+    ]
+    five = " UNION ALL ".join(f"SELECT {c} AS v FROM {t}" for c, t in columns)
+    e = adapter.estimate(five)
+    assert not e.ok and "more than 4 lookups" in e.error and len(lookups) == 4, e.error
+    e = adapter.estimate(five)  # the first four are remembered
+    assert e.ok and len(lookups) == 5, e.error
+    # So is the path of a table's files, which Dremio reads with deleted rows.
+    for _ in range(2):
+        assert adapter.estimate("SELECT SUM(id + 0) FROM lake.stoplog_deleted").ok
+    assert len(lookups) == 6 and "table_files" in lookups[-1]
+
+
 MYSQL_FAMILY = ["mysql", "mariadb"]
 
 
