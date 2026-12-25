@@ -2,6 +2,16 @@
 
 Stoplog estimates cost before execution with the warehouse's own planner, then applies deterministic formulas. The query itself never runs to produce an estimate. On MySQL, MariaDB and Databricks, Stoplog may run a small, time-limited lookup first to see how much of a large table the query's filter leaves (an index range, or the files of some partitions; see below). On Dremio, a time-limited lookup adds up the length of the text columns a query reads. `lookup_timeout_seconds: 0` turns it off.
 
+**Lookups count against budgets**, also when the query is then only explained, held or blocked. Each is reserved at its expected cost before it starts, and does not start if the budget cannot cover that. They are not part of the estimate that `cost.*` rules check.
+
+| Warehouse | Charged | If it fails or times out |
+|---|---|---|
+| Databricks | the time it ran (at least 1 s, at most `lookup_timeout_seconds`) at `dbu_per_hour` × `dbu_usd` | the same |
+| MySQL, MariaDB | the index pages it read, at `usd_per_tib` | the planner's share of the index |
+| Dremio | the text it read plus 4 bytes per value, at `usd_per_tib`; free once remembered for that table version | a guess of 64 bytes of text per value |
+
+`EXPLAIN` and metadata queries, on any warehouse, are not charged.
+
 | Tier | Meaning |
 |---|---|
 | `exact` | The warehouse reports the bytes it will bill (BigQuery on-demand, plain tables). |

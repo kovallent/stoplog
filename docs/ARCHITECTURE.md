@@ -7,7 +7,7 @@ CLI        ─▶ cli.py ────────┼─▶ engine.Guard.run()
                              │     2. policy.static_decision() block on any finding
                              │     3. ast_guard.enforce_limit() outer LIMIT only; a rewrite is re-checked
                              │     4. approvals.consume()      validate approval_id, if any
-                             │     5. adapter.estimate()       EXPLAIN / dry run → CostEstimate
+                             │     5. adapter.estimate()       EXPLAIN / dry run → CostEstimate; lookups charged to budgets
                              │     6. policy.cost_decision()   cap · hold · route · allow
                              │     7. budget.check/reserve()   session and agent spend
                              │     8. audit "decision"         fsync before execution

@@ -46,9 +46,9 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
-from ..cost import CostEstimate, bytes_to_usd
+from ..cost import TIB, CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
-from .lookups import constant_conditions
+from .lookups import charged, constant_conditions
 
 _NODE = re.compile(r"^(\d\d-\d\d)(\s+)(\w+)(\(.*?)?\s*:\s*rowType = RecordType\((.*)\): rowcount = ([0-9.Ee+-]+)")
 _WRITE_MARKERS = re.compile(
@@ -80,6 +80,10 @@ SCAN_MARGIN = 1.01
 SCAN_SLACK_BYTES = 4096
 #: Partitions read from a table's metadata per estimate; a table with more keeps its full size.
 MAX_PARTITIONS = 10_000
+#: What a text lookup is charged by: Arrow's offset for each value and, until the text is
+#: measured or when that times out, a guess at its length.
+OFFSET_BYTES = 4
+GUESSED_TEXT_BYTES = 64
 
 
 def _fields(row_type: str) -> list[str]:
@@ -590,13 +594,25 @@ class DremioAdapter(Adapter):
         sums = ", ".join(f"COALESCE(SUM(CAST(OCTET_LENGTH({c}) AS BIGINT)), 0) AS s{i}" for i, c in enumerate(quoted))
         lookup = f"SELECT {sums} FROM {_source(found) if found else table}"
 
-        def same_files(candidate: str, partition: str) -> bool:
+        def same_files(candidate: str, partition: str) -> dict | None:
+            """The scan `candidate` makes, if it reads the files the query does."""
             nodes = parse_plan(self._explain(candidate))
             scans = scans_of(nodes)
             if len(scans) != 1 or "filters=" in scans[0]["args"] or any("Filter" in n["op"] for n in nodes):
-                return False  # rows filtered out after they are read
-            other = manifest_of(nodes, scans[0])
-            return other == {**found, "filter": partition} if found else True
+                return None  # rows filtered out after they are read
+            if found and manifest_of(nodes, scans[0]) != {**found, "filter": partition}:
+                return None
+            return scans[0]
+
+        def measure(candidate: str, scan: dict) -> list[int]:
+            # Charged at the text it read and an offset for each value; the text is a guess
+            # until it is measured, and stays one if that times out.
+            usd_per_byte = self.conf.usd_per_tib / TIB
+            values = scan["rows"] * len(columns)
+            with charged(values * (OFFSET_BYTES + GUESSED_TEXT_BYTES) * usd_per_byte) as charge:
+                sizes = [int(v) for v in self._measure(candidate)]
+                charge.usd = (sum(sizes) + values * OFFSET_BYTES) * usd_per_byte
+            return sizes
 
         if found and found["filter"]:
             try:
@@ -606,13 +622,14 @@ class DremioAdapter(Adapter):
                 conditions = constant_conditions(sql, names, "dremio")
                 if conditions:
                     pruned = f"{lookup} WHERE {exp.and_(*conditions).sql(dialect='dremio')}"
-                    if same_files(pruned, found["filter"]):
-                        return [int(v) for v in self._measure(pruned)]
+                    if scan := same_files(pruned, found["filter"]):
+                        return measure(pruned, scan)
             except Exception:
                 pass  # the whole table is measured instead
-        if not same_files(lookup, ""):
+        scan = same_files(lookup, "")
+        if scan is None:
             raise ValueError(f"cannot measure the text of {table} as this query reads it (fail-closed)")
-        return [int(v) for v in self._measure(lookup)]
+        return measure(lookup, scan)
 
     def estimate(self, sql: str) -> CostEstimate:
         try:

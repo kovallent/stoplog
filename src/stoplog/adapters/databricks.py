@@ -40,12 +40,13 @@ import json
 import math
 import re
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
 from ..cost import CostEstimate, dbu_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
-from .lookups import constant_conditions
+from .lookups import charged, constant_conditions
 
 _UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4, "PiB": 1024**5, "EiB": 1024**6}
 _SIZE = re.compile(r"sizeInBytes=([0-9.]+(?:E[+-]?[0-9]+)?)\s*(B|KiB|MiB|GiB|TiB|PiB|EiB)?")
@@ -516,13 +517,24 @@ class DatabricksAdapter(Adapter):
             f"GROUP BY _metadata.file_path) AS f"
         )
 
+    def _seconds_usd(self, seconds: float) -> float:
+        return self.conf.dbu_per_hour * seconds / 3600 * self.conf.dbu_usd
+
     def _run_lookup(self, sql: str) -> tuple[int, int, int]:
+        limit = int(self.conf.lookup_timeout_seconds)
         cur = self._conn().cursor()
         try:
-            cur.execute(f"SET STATEMENT_TIMEOUT = {int(self.conf.lookup_timeout_seconds)}")
+            cur.execute(f"SET STATEMENT_TIMEOUT = {limit}")
             try:
-                cur.execute(sql)
-                files, size, footers = cur.fetchall()[0]
+                with charged(self._seconds_usd(limit)) as charge:
+                    started = time.monotonic()
+                    try:
+                        cur.execute(sql)
+                        files, size, footers = cur.fetchall()[0]
+                    finally:
+                        # At least 1 second, like a query. Time past the limit was spent
+                        # waiting for the warehouse, not running.
+                        charge.usd = self._seconds_usd(min(limit, max(1.0, time.monotonic() - started)))
             finally:
                 cur.execute("RESET STATEMENT_TIMEOUT")
         finally:

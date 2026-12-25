@@ -1,13 +1,57 @@
-"""Conditions a capped lookup may repeat from the agent's query (MySQL, MariaDB, Databricks).
+"""What the capped lookups share: the conditions one may repeat from the agent's query, and
+the budget each one is charged to (MySQL, MariaDB, Databricks, Dremio).
 
 A lookup measures the part of a table a query can read (an index range, the files of some
 partitions) before the query is priced. The conditions found here are candidates only:
 each adapter uses them solely when the warehouse's own plans show that the lookup covers
-what the query reads."""
+what the query reads.
+
+Lookups cost something themselves, so the engine sets a meter around each estimate and an
+adapter runs every lookup inside ``charged(...)``."""
 
 from __future__ import annotations
 
-from typing import Any
+import contextlib
+from collections.abc import Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+
+@dataclass
+class Charge:
+    """What a lookup cost. Left at None (it failed or timed out), the expected cost stays."""
+
+    usd: float | None = None
+
+
+class Meter(Protocol):
+    def lookup(self, expected_usd: float) -> contextlib.AbstractContextManager[Charge]: ...
+
+
+_METER: ContextVar[Meter | None] = ContextVar("stoplog_lookup_meter", default=None)
+
+
+@contextlib.contextmanager
+def metered(meter: Meter | None) -> Iterator[None]:
+    """Charge every lookup in this block to `meter` (None: lookups are not counted)."""
+    token = _METER.set(meter)
+    try:
+        yield
+    finally:
+        _METER.reset(token)
+
+
+@contextlib.contextmanager
+def charged(expected_usd: float) -> Iterator[Charge]:
+    """Run one lookup. Raises before it starts when the budget cannot cover
+    `expected_usd`; set ``usd`` on the result once the real cost is known."""
+    meter = _METER.get()
+    if meter is None:
+        yield Charge()
+        return
+    with meter.lookup(expected_usd) as charge:
+        yield charge
 
 
 def constant_conditions(sql: str, columns: set[str], dialect: str, *, functions: bool = False) -> list[Any]:

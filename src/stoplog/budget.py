@@ -17,10 +17,12 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .adapters.lookups import Charge
 from .ast_guard import Finding
 from .cost import _sane
 from .policy import BudgetRules
@@ -213,3 +215,36 @@ class BudgetTracker:
                         e[1] = actual_usd
                         break
                 self._save()
+
+
+class LookupRefused(RuntimeError):
+    """The budget cannot cover a lookup, so it did not run."""
+
+
+class LookupMeter:
+    """Charges the lookups one estimate runs. Each is reserved at its expected cost before
+    it starts and settled at its real one; one that fails keeps the expected cost. They
+    stay charged whatever happens to the query (explained, held or blocked)."""
+
+    def __init__(self, budgets: BudgetTracker, agent_id: str, session_id: str):
+        self._budgets, self._agent_id, self._session_id = budgets, agent_id, session_id
+        self.count = 0
+        self.usd = 0.0
+        self.refused: Finding | None = None
+
+    @contextlib.contextmanager
+    def lookup(self, expected_usd: float) -> Iterator[Charge]:
+        if not _sane(expected_usd):
+            raise ValueError(f"malformed lookup cost: {expected_usd!r}")
+        reservation, over = self._budgets.reserve(self._agent_id, self._session_id, expected_usd)
+        if over or reservation is None:
+            self.refused = over
+            raise LookupRefused(over.message if over else "no reservation")
+        self.count += 1
+        charge = Charge()
+        try:
+            yield charge
+        finally:
+            usd = charge.usd if charge.usd is not None and _sane(charge.usd) else expected_usd
+            self.usd += usd
+            self._budgets.settle(reservation, usd)

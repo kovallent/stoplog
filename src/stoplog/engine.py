@@ -19,10 +19,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .adapters.base import Adapter, QueryResult
+from .adapters.lookups import metered
 from .approvals import ApprovalError, ApprovalStore
 from .ast_guard import Analysis, Finding, analyze, enforce_limit
 from .audit import AuditError, AuditLog
-from .budget import BudgetTracker
+from .budget import BudgetTracker, LookupMeter
 from .cost import CostEstimate
 from .policy import Action, Decision, Policy, cost_decision, static_decision
 
@@ -42,6 +43,7 @@ class Outcome:
     approval_id: str | None = None
     warehouse: str | None = None
     budget: dict | None = None
+    lookups: dict | None = None  # charged pricing lookups: count and usd
     notes: list[str] = field(default_factory=list)
     guard_ms: float = 0.0
     estimate_ms: float = 0.0
@@ -56,7 +58,7 @@ class Outcome:
         }
         if self.sql != self.original_sql:
             d["original_sql"] = self.original_sql
-        for k in ("reasons", "estimate", "approval_id", "warehouse", "budget", "notes"):
+        for k in ("reasons", "estimate", "approval_id", "warehouse", "budget", "lookups", "notes"):
             v = getattr(self, k)
             if v:
                 d[k] = v
@@ -138,6 +140,7 @@ class Guard:
             approval_id=o.approval_id,
             warehouse=o.warehouse,
             budget=o.budget,
+            lookups=o.lookups,
             guard_ms=round(o.guard_ms, 3),
             estimate_ms=round(o.estimate_ms, 3) if o.estimate_ms else None,
             **extra,
@@ -282,22 +285,30 @@ class Guard:
                     )
                     self._audit("query", o, analysis=analysis, purpose=purpose, **ctx)
                     return o
+                meter = LookupMeter(self.budgets, agent_id, session_id) if self.policy.budgets.active else None
                 try:
-                    estimate = self.adapter.estimate(run_sql)
+                    with metered(meter):
+                        estimate = self.adapter.estimate(run_sql)
                 except Exception as e:  # adapters should not raise, but fail closed if they do
                     estimate = CostEstimate.failed(self.adapter.name, f"{type(e).__name__}: {e}")
                 finally:
                     self._estimate_slots.release()
                 o.estimate_ms = (time.perf_counter() - t1) * 1000
                 o.estimate = _estimate_dict(estimate)
+                if meter and meter.count:
+                    o.lookups = {"count": meter.count, "usd": round(meter.usd, 6)}
+                refused = meter.refused if meter else None
+                if refused and not estimate.error:
+                    o.notes.append("No budget was left for a pricing lookup, so the estimate is less precise.")
                 if estimate.error:
                     self._finish(
                         o,
                         "blocked",
                         [
+                            *([Finding(refused.rule, f"Pricing lookup refused. {refused.message}")] if refused else []),
                             Finding(
                                 "dry_run_error", f"Pre-flight dry run failed; blocked (fail-closed): {estimate.error}"
-                            )
+                            ),
                         ],
                     )
                     self._audit("query", o, analysis=analysis, purpose=purpose, **ctx)

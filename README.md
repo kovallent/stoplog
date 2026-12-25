@@ -188,7 +188,7 @@ New in `0.1.0a3` (2026-12-23):
 
 - **Estimates that were too low are fixed.** New live probes found StarRocks, Trino, Dremio and Databricks queries priced below what the warehouse read (Trino up to 2.8x, Databricks 3.3x, Dremio 15x, StarRocks 58x). On the same probes, no estimate is now below the engine's own counter.
 - **Filtered queries are priced closer to what they read.** One day of a partitioned Databricks table: 0.76 MB instead of 585 MB (it read 0.75 MB). One day of a Dremio Iceberg table: 71 KB instead of 6.6 MB. StarRocks counts exactly the tablets a query reads, and MySQL and MariaDB can measure an index range.
-- **Small lookup queries, on by default.** To get those prices, Stoplog may first run a time-limited query of its own on MySQL, MariaDB, Databricks and Dremio. `lookup_timeout_seconds: 0` turns it off.
+- **Small lookup queries, on by default.** To get those prices, Stoplog may first run a time-limited query of its own on MySQL, MariaDB, Databricks and Dremio. They count against budgets. `lookup_timeout_seconds: 0` turns them off.
 - **No price, no run.** Where a safe price is not possible (Hive tables without `ANALYZE`, Dremio list, map and struct columns), cost rules block the query and the message says why.
 
 From `0.1.0a2` (2026-12-15):
