@@ -174,6 +174,19 @@ def test_dremio_charges_the_text_it_reads(fails):
     assert meter.usd == pytest.approx((text + 1000 * OFFSET_BYTES) * ad.conf.usd_per_tib / TIB)
 
 
+def test_dremio_lookups_over_the_limit_are_not_charged():
+    head, scan = TEXT_PLAN.splitlines()
+    plan = "\n".join([head, *(scan.replace("lake.notes", f"lake.notes{i}") for i in range(6))])
+    ad = _dremio(FakeDremio(admin=True, plan=plan), allow_admin=True)
+    ad._measure = lambda sql: [0]
+    explain = ad._explain
+    ad._explain = lambda sql: TEXT_PLAN if "OCTET_LENGTH" in sql else explain(sql)
+    with metered(meter := _meter()):
+        e = ad.estimate("SELECT note FROM lake.notes0")
+    assert not e.ok and "more than 4 lookups" in e.error
+    assert meter.count == 4
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_mysql_charges_the_index_pages_it_reads(fails):
     from types import SimpleNamespace

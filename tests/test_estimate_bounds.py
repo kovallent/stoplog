@@ -11,9 +11,11 @@ import pytest
 
 from stoplog.adapters.base import AdapterError
 from stoplog.adapters.dremio import (
+    MAX_LOOKUPS,
     SCAN_MARGIN,
     SCAN_SLACK_BYTES,
     DremioAdapter,
+    _Lookups,
     compile_partition_filter,
     partition_values,
     text_columns,
@@ -524,6 +526,94 @@ def test_dremio_counts_the_file_paths_read_with_deleted_rows():
         ad.estimate("SELECT * FROM lake.t").bytes
         == math.ceil((1000 * 13 + 1000 * 100) * SCAN_MARGIN) + SCAN_SLACK_BYTES
     )
+
+
+def _dremio_many(row, cols, scans, *, size=100):
+    """An adapter whose query reads `scans`, a list of (table, snapshot or None) pairs;
+    a scan with no snapshot has no manifest. Lookups see each table's own plan."""
+    ad = _dremio_text("", sizes=(size, size))
+
+    def plan(pairs, **kw):
+        out = []
+        for table, snapshot in pairs:
+            text = _dremio_plan(**{"row": row, "cols": cols, "expr": "", **kw}, snapshot=snapshot or "1")
+            text = text.replace("lake.t]", f"{table}]")
+            out += [line for line in text.splitlines() if snapshot or "IcebergManifest" not in line]
+        return "\n".join(out)
+
+    ad.scans = scans
+
+    def explain(sql):
+        if sql.startswith("SELECT *"):
+            return plan(ad.scans)
+        table = sql.split(" FROM ")[1]
+        return plan([next(s for s in ad.scans if s[0] == table)], **(LOOKUP if "OCTET_LENGTH" in sql else {}))
+
+    ad._explain = explain
+    return ad
+
+
+def _tables(n, snapshot="1"):
+    return [(f"lake.t{i}", snapshot) for i in range(n)]
+
+
+PATH = "D_R_E_M_I_O_D_A_T_A_F_I_L_E_F_I_L_E_P_A_T_H"
+DELETED = (f"DATE d, VARCHAR(65536) {PATH}", f"`d`, `{PATH}`")
+
+
+@pytest.mark.parametrize("columns", [(TEXT["row"], TEXT["cols"]), DELETED])
+def test_dremio_runs_at_most_four_lookups_per_query(columns):
+    ad = _dremio_many(*columns, _tables(MAX_LOOKUPS))
+    assert ad.estimate("SELECT *").ok and len(ad.measured) == MAX_LOOKUPS == 4
+
+    ad = _dremio_many(*columns, _tables(9))
+    for done in (4, 8):
+        e = ad.estimate("SELECT *")
+        assert not e.ok and "more than 4 lookups" in e.error and "set text_bytes" in e.error
+        assert len(ad.measured) == done  # what was measured is remembered, so a retry goes on
+    e = ad.estimate("SELECT *")
+    assert e.ok and len(ad.measured) == len({sql for sql, _ in ad.measured}) == 9
+    assert len(e.details["scans"]) == 9 and all(s["text_bytes"] for s in e.details["scans"])
+
+
+# The scan with no manifest reads text only: delete files are known from a manifest.
+@pytest.mark.parametrize(
+    "columns,snapshot", [((TEXT["row"], TEXT["cols"]), "1"), ((TEXT["row"], TEXT["cols"]), None), (DELETED, "1")]
+)
+def test_dremio_scans_of_one_table_share_a_lookup(columns, snapshot):
+    ad = _dremio_many(*columns, _tables(1, snapshot) * 6)
+    e = ad.estimate("SELECT *")
+    assert e.ok and len(ad.measured) == 1 and len(e.details["scans"]) == 6
+
+
+def test_dremio_tables_without_text_or_with_text_bytes_need_no_lookups():
+    assert _dremio_many("INTEGER id, DATE d", "`id`, `d`", _tables(9)).estimate("SELECT *").ok
+    ad = _dremio_many(TEXT["row"], TEXT["cols"], _tables(9))
+    ad.conf.text_bytes = 200
+    assert ad.estimate("SELECT *").ok and not ad.measured
+
+
+def test_dremio_failed_lookups_count_towards_the_limit():
+    """A partition lookup that fails is followed by one of the whole table: two each."""
+    ad = _dremio_text(_dremio_plan(**TEXT))
+    lookups = _Lookups()
+
+    def fail(sql):
+        raise ValueError("timed out")
+
+    for i in range(MAX_LOOKUPS):
+        with pytest.raises(ValueError, match="timed out"):
+            lookups.run(f"q{i}", fail)
+    with pytest.raises(ValueError, match="more than 4 lookups"):
+        ad._measure_text(DAY_SQL, "lake.t", None, ["note"], lookups)
+    assert not ad.measured
+
+
+def test_dremio_file_paths_of_a_table_that_just_changed_are_not_remembered():
+    ad = _dremio_many(*DELETED, _tables(1))
+    ad._is_current = lambda found: False
+    assert ad.estimate("SELECT *").ok and ad.estimate("SELECT *").ok
+    assert len(ad.measured) == 2 and not ad._path_cache
 
 
 def test_dremio_column_names_with_commas_and_spaces():
