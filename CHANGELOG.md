@@ -4,6 +4,15 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.1.0a5] - 2026-12-26
+
+Fifth pre-release, about the lookup queries Stoplog runs to price a query on MySQL, MariaDB, Databricks and Dremio: they now count against budgets, and one query can no longer start an unlimited number of them on Databricks or Dremio. Other warehouses are not affected.
+
+**Migrations from 0.1.0a4.** Policy, budget and approval files need no change. On these four warehouses:
+- With budgets on, agents reach them a little sooner. Review `budgets` if yours are tight.
+- With cost rules, budgets or routing on, some queries that ran before are now blocked: on Databricks, one that reads more than 4 older table versions; on Dremio, one that needs more than 4 text lookups (run it again to measure up to 4 more tables, or set `text_bytes`).
+- Responses and audit records have a new `lookups` field (`count` and `usd`) when a lookup was charged.
+
 ### Changed
 - Budgets now count the lookups Stoplog runs to price a query, on every warehouse that runs them. Before, they were free, also to an agent with no budget left. Databricks: the time each one runs, at `dbu_per_hour` and `dbu_usd`. MySQL, MariaDB and Dremio: the data each one reads, at `usd_per_tib`. They stay counted when the query is only explained, held or blocked, so agents reach their budgets a little sooner. A lookup the budget cannot cover does not start: the query keeps its full-size price, or has none where the lookup is needed (Dremio text, older Databricks versions). The response and the audit record show them under `lookups`.
 
@@ -164,7 +173,8 @@ First pre-release, published to reserve the `stoplog` name on PyPI. It is an alp
 - JSON audit record for every request, written before execution.
 - Adapters: DuckDB, Snowflake, BigQuery, Databricks. CLI: `stoplog serve`, `demo`, `bench`, `doctor`, `approvals`.
 
-[Unreleased]: https://github.com/kovallent/stoplog/compare/v0.1.0a4...HEAD
+[Unreleased]: https://github.com/kovallent/stoplog/compare/v0.1.0a5...HEAD
+[0.1.0a5]: https://github.com/kovallent/stoplog/compare/v0.1.0a4...v0.1.0a5
 [0.1.0a4]: https://github.com/kovallent/stoplog/compare/v0.1.0a3...v0.1.0a4
 [0.1.0a3]: https://github.com/kovallent/stoplog/compare/v0.1.0a2...v0.1.0a3
 [0.1.0a2]: https://github.com/kovallent/stoplog/compare/v0.1.0a1...v0.1.0a2
