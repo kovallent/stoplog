@@ -37,7 +37,7 @@ pip install stoplog
 stoplog demo
 ```
 
-Needs Python 3.11 or later. Stoplog is in alpha, so PyPI has pre-releases only (the latest is `0.1.0a4`); a plain `pip install stoplog` installs it. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
+Needs Python 3.11 or later. Stoplog is in alpha, so PyPI has pre-releases only (the latest is `0.1.0a5`); a plain `pip install stoplog` installs it. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
 
 The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
@@ -182,7 +182,9 @@ The test suite adds about 19,000 generated cases on top of the corpus (`tests/ad
 
 ## Recent work
 
-New in the `0.1.0a4` pre-release (2026-12-23): **security fixes. Upgrade if you rely on blocked tables or columns.** Earlier versions let some queries read them under another name. The full list, with what to check when upgrading, is in [`CHANGELOG.md`](https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md).
+New in the `0.1.0a5` pre-release (2026-12-26): **the lookup queries Stoplog runs to price a query count against budgets** on MySQL, MariaDB, Databricks and Dremio, and one query can no longer start an unlimited number of them on Databricks or Dremio.
+
+New in `0.1.0a4` (2026-12-23): **security fixes. Upgrade if you rely on blocked tables or columns.** Earlier versions let some queries read them under another name. The full list, with what to check when upgrading, is in [`CHANGELOG.md`](https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md).
 
 New in `0.1.0a3` (2026-12-23):
 
